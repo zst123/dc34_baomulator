@@ -107,7 +107,14 @@ struct TlbEntry {
     ppn: u32, // physical base of the 4KiB page
     flags: u8,
     valid: bool,
+    /// Resolved host backing store for `ppn`: index into `Machine::regions`
+    /// plus the byte offset of the page base, or `NO_REGION` when the page
+    /// is a device aperture and must go through the `*_phys` routing.
+    region: u32,
+    roff: u32,
 }
+
+const NO_REGION: u32 = u32::MAX;
 
 const TLB_SIZE: usize = 64;
 
@@ -126,6 +133,21 @@ pub struct Cpu {
     pub pc_ring_pos: usize,
     tlb_i: [TlbEntry; TLB_SIZE],
     tlb_d: [TlbEntry; TLB_SIZE],
+    /// Instruction-fetch page cache. Valid only while (vpn, satp, prv) all
+    /// match, and only for pages that live wholly inside a plain memory
+    /// region, so a hit skips both the page walk and the physical routing.
+    /// Cleared by `flush_tlb` (satp write / SFENCE.VMA) like the TLB.
+    fc_valid: bool,
+    fc_vpn: u32,
+    fc_satp: u32,
+    fc_prv: u8,
+    fc_region: u32,
+    fc_off: u32,
+    /// Host backing store resolved by the last `translate` call. Kept in the
+    /// struct rather than returned so the hot translate path can stay a
+    /// register-sized `Result<u32, Trap>`.
+    xl_region: u32,
+    xl_roff: u32,
 }
 
 impl Cpu {
@@ -145,6 +167,14 @@ impl Cpu {
             pc_ring_pos: 0,
             tlb_i: [TlbEntry::default(); TLB_SIZE],
             tlb_d: [TlbEntry::default(); TLB_SIZE],
+            fc_valid: false,
+            fc_vpn: 0,
+            fc_satp: 0,
+            fc_prv: 0,
+            fc_region: 0,
+            fc_off: 0,
+            xl_region: NO_REGION,
+            xl_roff: 0,
         };
         // misa: RV32 + I M A C
         cpu.csr[CSR_MISA] = (1 << 30) | ext('i') | ext('m') | ext('a') | ext('c') | ext('s') | ext('u');
@@ -159,9 +189,13 @@ impl Cpu {
         for e in self.tlb_d.iter_mut() {
             e.valid = false;
         }
+        self.fc_valid = false;
     }
 
     // ---- Sv32 translation ----
+    /// Translate `vaddr`. As a side effect `self.xl_region` / `self.xl_roff`
+    /// describe the host backing store of the page (`NO_REGION` = device
+    /// aperture, use the `*_phys` routing).
     fn translate(
         &mut self,
         mach: &mut Machine,
@@ -171,6 +205,9 @@ impl Cpu {
         let satp = self.csr[CSR_SATP];
         let use_vm = satp & 0x8000_0000 != 0 && self.prv <= PRV_S;
         if !use_vm {
+            let (region, roff) = mach.page_slice(vaddr).unwrap_or((NO_REGION, 0));
+            self.xl_region = region;
+            self.xl_roff = roff;
             return Ok(vaddr);
         }
         let sum = self.csr[CSR_MSTATUS] & MSTATUS_SUM != 0;
@@ -181,6 +218,8 @@ impl Cpu {
             let e = if acc == 0 { self.tlb_i[idx] } else { self.tlb_d[idx] };
             if e.valid && e.vpn == vpn {
                 if Self::perm_ok(self.prv, e.flags, acc, sum, mxr) {
+                    self.xl_region = e.region;
+                    self.xl_roff = e.roff;
                     return Ok(e.ppn | (vaddr & 0xfff));
                 }
                 return Err(self.page_fault(acc, vaddr));
@@ -228,8 +267,11 @@ impl Cpu {
             }
             mach.write32_phys(pte_addr, pte);
         }
+        let (region, roff) = mach.page_slice(ppn).unwrap_or((NO_REGION, 0));
+        self.xl_region = region;
+        self.xl_roff = roff;
         let tlb = if acc == 0 { &mut self.tlb_i } else { &mut self.tlb_d };
-        tlb[idx] = TlbEntry { vpn, ppn, flags, valid: true };
+        tlb[idx] = TlbEntry { vpn, ppn, flags, valid: true, region, roff };
         Ok(ppn | (vaddr & 0xfff))
     }
 
@@ -413,17 +455,80 @@ impl Cpu {
     }
 
     // ---- memory helpers ----
+    #[inline]
     fn fetch16(&mut self, mach: &mut Machine, vaddr: u32) -> Result<u16, Trap> {
+        if self.fc_valid
+            && self.fc_vpn == vaddr >> 12
+            && self.fc_satp == self.csr[CSR_SATP]
+            && self.fc_prv == self.prv
+        {
+            let o = (self.fc_off + (vaddr & 0xffe)) as usize;
+            let d = mach.region_bytes(self.fc_region);
+            return Ok(u16::from_le_bytes([d[o], d[o + 1]]));
+        }
+        self.fetch16_slow(mach, vaddr)
+    }
+
+    /// Grab all four instruction bytes in one go when the fetch page cache is
+    /// hot and the 4 bytes lie inside that page (so both halves share the same
+    /// translation and permissions). Returns None to use the 2 × fetch16 path.
+    #[inline]
+    fn fetch32_fast(&self, mach: &Machine, vaddr: u32) -> Option<u32> {
+        if self.fc_valid
+            && self.fc_vpn == vaddr >> 12
+            && self.fc_satp == self.csr[CSR_SATP]
+            && self.fc_prv == self.prv
+            && (vaddr & 0xfff) <= 0xffc
+        {
+            let o = (self.fc_off + (vaddr & 0xfff)) as usize;
+            let d = mach.region_bytes(self.fc_region);
+            let b: [u8; 4] = d[o..o + 4].try_into().unwrap();
+            return Some(u32::from_le_bytes(b));
+        }
+        None
+    }
+
+    fn fetch16_slow(&mut self, mach: &mut Machine, vaddr: u32) -> Result<u16, Trap> {
         let pa = self.translate(mach, vaddr, 0)?;
+        let (region, roff) = (self.xl_region, self.xl_roff);
+        if region != NO_REGION {
+            self.fc_valid = true;
+            self.fc_vpn = vaddr >> 12;
+            self.fc_satp = self.csr[CSR_SATP];
+            self.fc_prv = self.prv;
+            self.fc_region = region;
+            self.fc_off = roff;
+            let o = (roff + (vaddr & 0xffe)) as usize;
+            let d = mach.region_bytes(region);
+            return Ok(u16::from_le_bytes([d[o], d[o + 1]]));
+        }
+        self.fc_valid = false;
         Ok(mach.read16_phys(pa))
     }
 
     fn load(&mut self, mach: &mut Machine, vaddr: u32, size: u8, sign: bool) -> Result<u32, Trap> {
         let pa = self.translate(mach, vaddr, 1)?;
-        let v = match size {
-            1 => mach.read8_phys(pa) as u32,
-            2 => mach.read16_phys(pa) as u32,
-            _ => mach.read32_phys(pa),
+        let (region, roff) = (self.xl_region, self.xl_roff);
+        // Fast path: page is plain memory, so read the host bytes directly.
+        // Offsets past the page end stay inside the same region and hit the
+        // same bytes `read*_phys` would have returned for `pa`.
+        let v = if region != NO_REGION {
+            let o = (roff + (vaddr & 0xfff)) as usize;
+            let d = mach.region_bytes(region);
+            match size {
+                1 => d[o] as u32,
+                2 => u16::from_le_bytes([d[o], d[o + 1]]) as u32,
+                _ => {
+                    let b: [u8; 4] = d[o..o + 4].try_into().unwrap();
+                    u32::from_le_bytes(b)
+                }
+            }
+        } else {
+            match size {
+                1 => mach.read8_phys(pa) as u32,
+                2 => mach.read16_phys(pa) as u32,
+                _ => mach.read32_phys(pa),
+            }
         };
         Ok(if sign {
             match size {
@@ -438,10 +543,15 @@ impl Cpu {
 
     fn store(&mut self, mach: &mut Machine, vaddr: u32, size: u8, val: u32) -> Result<(), Trap> {
         let pa = self.translate(mach, vaddr, 2)?;
-        match size {
-            1 => mach.write8_phys(pa, val as u8),
-            2 => mach.write16_phys(pa, val as u16),
-            _ => mach.write32_phys(pa, val),
+        let (region, roff) = (self.xl_region, self.xl_roff);
+        let done = region != NO_REGION
+            && mach.write_region(region, roff + (vaddr & 0xfff), size, val, pa);
+        if !done {
+            match size {
+                1 => mach.write8_phys(pa, val as u8),
+                2 => mach.write16_phys(pa, val as u16),
+                _ => mach.write32_phys(pa, val),
+            }
         }
         self.reservation = 0;
         Ok(())
@@ -468,6 +578,32 @@ impl Cpu {
         self.pc_ring_pos = self.pc_ring_pos.wrapping_add(1);
         mach.cur_pc = pc0;
         mach.satp = self.csr[CSR_SATP];
+        // fast path: whole instruction word from the cached fetch page
+        if let Some(w) = self.fetch32_fast(mach, pc0) {
+            let lo = w as u16;
+            if lo & 3 != 3 {
+                self.pc = pc0.wrapping_add(2);
+                match self.exec16(mach, lo) {
+                    Ok(()) | Err(Trap { cause: u32::MAX, .. }) => {}
+                    Err(t) => {
+                        self.pc = pc0;
+                        self.trap(t.cause, t.tval);
+                    }
+                }
+            } else {
+                self.pc = pc0.wrapping_add(4);
+                match self.exec32(mach, w) {
+                    Ok(()) => {}
+                    Err(t) => {
+                        self.pc = pc0;
+                        self.trap(t.cause, t.tval);
+                    }
+                }
+            }
+            self.x[0] = 0;
+            self.instret += 1;
+            return;
+        }
         match self.fetch16(mach, pc0) {
             Err(t) => {
                 self.trap(t.cause, t.tval);
