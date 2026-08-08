@@ -3,6 +3,7 @@
 //! as used on the Baochip-1x SoC.
 
 use crate::bus::Machine;
+use crate::dec::{self, Op};
 
 pub const PRV_U: u8 = 0;
 pub const PRV_S: u8 = 1;
@@ -118,6 +119,49 @@ const NO_REGION: u32 = u32::MAX;
 
 const TLB_SIZE: usize = 64;
 
+// ---- decoded-block cache ----
+
+/// Direct-mapped block table size (entries). Blocks are keyed by the PHYSICAL
+/// address of their first instruction, so the same code reached through two
+/// different mappings shares one decode and a write through any mapping is
+/// caught by a single physical-page check.
+const NBLK: usize = 1 << 14;
+/// Longest run of instructions decoded into one block.
+const MAX_BLOCK_OPS: usize = 48;
+/// Decoded-op arena cap; hitting it recycles the whole cache.
+const OPS_CAP: usize = 1 << 20;
+
+#[derive(Clone, Copy)]
+struct BlkEnt {
+    pa: u32,
+    /// `Machine::code_gen` when this entry was built; any mismatch = stale.
+    gen: u32,
+    start: u32,
+    n: u32,
+}
+
+/// Decoded-instruction cache: a flat arena of [`Op`]s plus a direct-mapped
+/// index from physical address to the straight-line run starting there.
+///
+/// Invalidation is O(1): `Machine::code_gen` is bumped and every entry (and the
+/// arena itself) becomes unreachable, so no table has to be walked or cleared.
+struct Blocks {
+    ops: Vec<Op>,
+    tab: Box<[BlkEnt]>,
+    /// `code_gen` the arena contents belong to
+    gen: u32,
+}
+
+impl Blocks {
+    fn new() -> Blocks {
+        Blocks {
+            ops: Vec::new(),
+            tab: vec![BlkEnt { pa: 0, gen: 0, start: 0, n: 0 }; NBLK].into_boxed_slice(),
+            gen: 0,
+        }
+    }
+}
+
 pub struct Cpu {
     pub x: [u32; 32],
     pub pc: u32,
@@ -145,6 +189,9 @@ pub struct Cpu {
     fc_prv: u8,
     fc_region: u32,
     fc_off: u32,
+    /// physical base address of the cached fetch page (block-cache key input)
+    fc_ppn: u32,
+    blocks: Blocks,
     /// Host backing store resolved by the last `translate` call. Kept in the
     /// struct rather than returned so the hot translate path can stay a
     /// register-sized `Result<u32, Trap>`.
@@ -176,6 +223,8 @@ impl Cpu {
             fc_prv: 0,
             fc_region: 0,
             fc_off: 0,
+            fc_ppn: 0,
+            blocks: Blocks::new(),
             xl_region: NO_REGION,
             xl_roff: 0,
         };
@@ -472,25 +521,6 @@ impl Cpu {
         self.fetch16_slow(mach, vaddr)
     }
 
-    /// Grab all four instruction bytes in one go when the fetch page cache is
-    /// hot and the 4 bytes lie inside that page (so both halves share the same
-    /// translation and permissions). Returns None to use the 2 × fetch16 path.
-    #[inline]
-    fn fetch32_fast(&self, mach: &Machine, vaddr: u32) -> Option<u32> {
-        if self.fc_valid
-            && self.fc_vpn == vaddr >> 12
-            && self.fc_satp == self.csr[CSR_SATP]
-            && self.fc_prv == self.prv
-            && (vaddr & 0xfff) <= 0xffc
-        {
-            let o = (self.fc_off + (vaddr & 0xfff)) as usize;
-            let d = mach.region_bytes(self.fc_region);
-            let b: [u8; 4] = d[o..o + 4].try_into().unwrap();
-            return Some(u32::from_le_bytes(b));
-        }
-        None
-    }
-
     fn fetch16_slow(&mut self, mach: &mut Machine, vaddr: u32) -> Result<u16, Trap> {
         let pa = self.translate(mach, vaddr, 0)?;
         let (region, roff) = (self.xl_region, self.xl_roff);
@@ -501,6 +531,7 @@ impl Cpu {
             self.fc_prv = self.prv;
             self.fc_region = region;
             self.fc_off = roff;
+            self.fc_ppn = pa & !0xfff;
             let o = (roff + (vaddr & 0xffe)) as usize;
             let d = mach.region_bytes(region);
             return Ok(u16::from_le_bytes([d[o], d[o + 1]]));
@@ -560,12 +591,165 @@ impl Cpu {
         Ok(())
     }
 
+    // ---- decoded-block engine ----
+    //
+    // Instructions are decoded once into `dec::Op`s, chained into straight-line
+    // blocks keyed by the PHYSICAL address of the first instruction, and
+    // re-executed from there. `run_slice` walks a block with a tight loop; the
+    // per-instruction fetch, decode, immediate extraction and dispatch chain of
+    // the old `step`/`exec16`/`exec32` are gone.
+
+    #[inline]
+    fn note_pc(&mut self, pc: u32) {
+        self.pc_ring[self.pc_ring_pos & 4095] = pc;
+        self.pc_ring_pos = self.pc_ring_pos.wrapping_add(1);
+    }
+
+    /// Resolve the host page backing `self.pc`, as (region, page offset,
+    /// physical page base). `Ok(None)` means the page is not plain memory (a
+    /// device aperture) and must go through the two-halfword fetch path.
+    #[inline]
+    fn fetch_page(&mut self, mach: &mut Machine) -> Result<Option<(u32, u32, u32)>, Trap> {
+        let pc = self.pc;
+        let vpn = pc >> 12;
+        if self.fc_valid
+            && self.fc_vpn == vpn
+            && self.fc_satp == self.csr[CSR_SATP]
+            && self.fc_prv == self.prv
+        {
+            return Ok(Some((self.fc_region, self.fc_off, self.fc_ppn)));
+        }
+        let pa = self.translate(mach, pc, 0)?;
+        let region = self.xl_region;
+        if region == NO_REGION {
+            self.fc_valid = false;
+            return Ok(None);
+        }
+        let roff = self.xl_roff;
+        self.fc_valid = true;
+        self.fc_vpn = vpn;
+        self.fc_satp = self.csr[CSR_SATP];
+        self.fc_prv = self.prv;
+        self.fc_region = region;
+        self.fc_off = roff;
+        self.fc_ppn = pa & !0xfff;
+        Ok(Some((region, roff, pa & !0xfff)))
+    }
+
+    /// Decoded block starting at physical address `pa`, building it on a miss.
+    /// `None` when the first instruction is a 32-bit word straddling the page
+    /// end (the caller falls back to the two-halfword path).
+    #[inline]
+    fn find_or_build(
+        &mut self,
+        mach: &mut Machine,
+        pa: u32,
+        region: u32,
+        page_off: u32,
+    ) -> Option<(u32, u32)> {
+        let idx = ((pa >> 1) as usize) & (NBLK - 1);
+        let e = self.blocks.tab[idx];
+        if e.gen == mach.code_gen && e.pa == pa {
+            return Some((e.start, e.n));
+        }
+        self.build_block(mach, pa, region, page_off, idx)
+    }
+
+    #[inline(never)]
+    fn build_block(
+        &mut self,
+        mach: &mut Machine,
+        pa: u32,
+        region: u32,
+        page_off: u32,
+        idx: usize,
+    ) -> Option<(u32, u32)> {
+        // Flag the page first: "a block exists ⇒ its page is flagged" is what
+        // makes write invalidation airtight.
+        mach.mark_code_page(pa);
+        if self.blocks.ops.len() + MAX_BLOCK_OPS > OPS_CAP {
+            mach.invalidate_code();
+        }
+        let gen = mach.code_gen;
+        if self.blocks.gen != gen {
+            self.blocks.ops.clear();
+            self.blocks.gen = gen;
+        }
+        let start = self.blocks.ops.len() as u32;
+        let n = {
+            let d = mach.region_bytes(region);
+            dec::build_block(&mut self.blocks.ops, d, page_off, pa & 0xfff, MAX_BLOCK_OPS)
+        };
+        if n == 0 {
+            return None;
+        }
+        self.blocks.tab[idx] = BlkEnt { pa, gen, start, n };
+        Some((start, n))
+    }
+
+    /// Advance past `op`, execute it, and take any trap it raises.
+    #[inline]
+    fn run_op(&mut self, mach: &mut Machine, op: Op, pc: u32) {
+        self.pc = pc.wrapping_add(op.width());
+        if let Err(t) = self.exec_op(mach, op, pc) {
+            self.pc = pc;
+            self.trap(t.cause, t.tval);
+        }
+        self.x[0] = 0;
+        self.instret += 1;
+    }
+
+    /// One instruction fetched a halfword at a time — used for pages that are
+    /// not plain memory and for a 32-bit instruction straddling a page end.
+    fn step_uncached(&mut self, mach: &mut Machine) {
+        let pc0 = self.pc;
+        let lo = match self.fetch16(mach, pc0) {
+            Ok(v) => v,
+            Err(t) => {
+                self.trap(t.cause, t.tval);
+                return;
+            }
+        };
+        let op = if lo & 3 != 3 {
+            dec::decode16(lo as u32)
+        } else {
+            match self.fetch16(mach, pc0.wrapping_add(2)) {
+                Ok(hi) => dec::decode32((hi as u32) << 16 | lo as u32),
+                Err(t) => {
+                    self.trap(t.cause, t.tval);
+                    return;
+                }
+            }
+        };
+        self.run_op(mach, op, pc0);
+    }
+
+    /// Fetch/decode/execute exactly one instruction at `self.pc`.
+    fn exec_one(&mut self, mach: &mut Machine) {
+        let pc0 = self.pc;
+        match self.fetch_page(mach) {
+            Err(t) => self.trap(t.cause, t.tval),
+            Ok(None) => self.step_uncached(mach),
+            Ok(Some((region, page_off, ppn))) => {
+                let pa = ppn | (pc0 & 0xfff);
+                match self.find_or_build(mach, pa, region, page_off) {
+                    None => self.step_uncached(mach),
+                    Some((start, _)) => {
+                        let op = self.blocks.ops[start as usize];
+                        self.run_op(mach, op, pc0);
+                    }
+                }
+            }
+        }
+    }
+
     /// Execute one instruction (or take a pending interrupt). `mip_ext` carries
     /// device-driven interrupt pending bits (MTIP/MEIP/MSIP/SEIP).
     pub fn step(&mut self, mach: &mut Machine, mip_ext: u32) {
         if self.wfi {
             // sleep until any enabled interrupt is pending
-            let merged = self.csr[CSR_MIP] | (mip_ext & ((1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_S_EXT)));
+            let merged = self.csr[CSR_MIP]
+                | (mip_ext & ((1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_S_EXT)));
             if merged & self.csr[CSR_MIE] == 0 {
                 self.instret += 1;
                 return; // still asleep
@@ -576,635 +760,427 @@ impl Cpu {
             self.instret += 1;
             return;
         }
-        let pc0 = self.pc;
         // The pc ring is debug-only instrumentation: a 4-byte store into a
-        // 16 KiB circular buffer on EVERY instruction, which churns a third of
-        // L1d every 4096 instructions for a view nothing but the debug bins
-        // read. Off by default; `emu_pc_ring_enable` turns it on (the bins that
-        // call `emu_pc_ring` do so themselves). The predicted-false branch is
-        // far cheaper than the store it guards.
+        // 16 KiB circular buffer on EVERY instruction, for a view nothing but
+        // the debug bins read. Off by default (`emu_pc_ring_enable`).
         if self.pc_ring_on {
-            self.pc_ring[self.pc_ring_pos & 4095] = pc0;
-            self.pc_ring_pos = self.pc_ring_pos.wrapping_add(1);
+            let p = self.pc;
+            self.note_pc(p);
         }
-        mach.cur_pc = pc0;
-        mach.satp = self.csr[CSR_SATP];
-        // fast path: whole instruction word from the cached fetch page
-        if let Some(w) = self.fetch32_fast(mach, pc0) {
-            let lo = w as u16;
-            if lo & 3 != 3 {
-                self.pc = pc0.wrapping_add(2);
-                match self.exec16(mach, lo) {
-                    Ok(()) | Err(Trap { cause: u32::MAX, .. }) => {}
-                    Err(t) => {
-                        self.pc = pc0;
-                        self.trap(t.cause, t.tval);
-                    }
+        self.exec_one(mach);
+    }
+
+    /// Run up to `budget` instructions, advancing device time by `ns` per
+    /// instruction. Returns (instructions retired, "ended asleep" flag).
+    ///
+    /// This is `step` + `Machine::tick`, `budget` times, with the interrupt
+    /// evaluation hoisted to block boundaries — which is **exact**, not an
+    /// approximation, because nothing inside a block can change its outcome:
+    ///
+    /// * `mip_ext` is fixed for the whole call (the caller re-samples it on the
+    ///   same cadence it always did);
+    /// * every instruction that can alter `mip`/`mie`/`mstatus`/`prv`/`satp` —
+    ///   all of SYSTEM, i.e. CSR ops, ECALL/EBREAK, MRET/SRET, WFI, SFENCE —
+    ///   ends its block, so the check runs again before the next one;
+    /// * a taken branch or any trap leaves the block through the `pc` check
+    ///   below, which also re-runs the check.
+    ///
+    /// Device time still advances once per instruction, so `settle` replays
+    /// exactly as before.
+    pub fn run_slice(
+        &mut self,
+        mach: &mut Machine,
+        mip_ext: u32,
+        budget: u32,
+        ns: u64,
+    ) -> (u32, u32) {
+        let mut n = 0u32;
+        let mut asleep = 0u32;
+        'outer: while n < budget {
+            if self.wfi {
+                let merged = self.csr[CSR_MIP]
+                    | (mip_ext & ((1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_S_EXT)));
+                if merged & self.csr[CSR_MIE] == 0 {
+                    self.instret += 1;
+                    n += 1;
+                    mach.tick(ns * 2048);
+                    asleep = 1;
+                    continue;
                 }
-            } else {
-                self.pc = pc0.wrapping_add(4);
-                match self.exec32(mach, w) {
-                    Ok(()) => {}
-                    Err(t) => {
-                        self.pc = pc0;
-                        self.trap(t.cause, t.tval);
-                    }
+                self.wfi = false;
+            }
+            if self.check_interrupts(mip_ext) {
+                self.instret += 1;
+                n += 1;
+                mach.tick(ns);
+                asleep = 0;
+                continue;
+            }
+            let mut pc = self.pc;
+            let (start, cnt) = match self.fetch_page(mach) {
+                Err(t) => {
+                    // instruction page fault: `instret` does not advance
+                    self.trap(t.cause, t.tval);
+                    n += 1;
+                    mach.tick(ns);
+                    asleep = 0;
+                    continue;
                 }
-            }
-            self.x[0] = 0;
-            self.instret += 1;
-            return;
-        }
-        match self.fetch16(mach, pc0) {
-            Err(t) => {
-                self.trap(t.cause, t.tval);
-                return;
-            }
-            Ok(lo) => {
-                if lo & 3 != 3 {
-                    // compressed
-                    self.pc = pc0.wrapping_add(2);
-                    match self.exec16(mach, lo) {
-                        Ok(()) | Err(Trap { cause: u32::MAX, .. }) => {}
-                        Err(t) => {
-                            self.pc = pc0;
-                            self.trap(t.cause, t.tval);
-                        }
+                Ok(None) => {
+                    if self.pc_ring_on {
+                        self.note_pc(pc);
                     }
-                } else {
-                    match self.fetch16(mach, pc0.wrapping_add(2)) {
-                        Err(t) => {
-                            self.trap(t.cause, t.tval);
-                            return;
-                        }
-                        Ok(hi) => {
-                            let instr = (hi as u32) << 16 | lo as u32;
-                            self.pc = pc0.wrapping_add(4);
-                            match self.exec32(mach, instr) {
-                                Ok(()) => {}
-                                Err(t) => {
-                                    self.pc = pc0;
-                                    self.trap(t.cause, t.tval);
-                                }
+                    self.step_uncached(mach);
+                    n += 1;
+                    mach.tick(ns);
+                    asleep = 0;
+                    continue;
+                }
+                Ok(Some((region, page_off, ppn))) => {
+                    let pa = ppn | (pc & 0xfff);
+                    match self.find_or_build(mach, pa, region, page_off) {
+                        Some(v) => v,
+                        None => {
+                            if self.pc_ring_on {
+                                self.note_pc(pc);
                             }
+                            self.step_uncached(mach);
+                            n += 1;
+                            mach.tick(ns);
+                            asleep = 0;
+                            continue;
                         }
                     }
                 }
+            };
+            asleep = 0;
+            let end = start + cnt;
+            let mut i = start;
+            while i < end && n < budget {
+                let op = self.blocks.ops[i as usize];
+                if self.pc_ring_on {
+                    self.note_pc(pc);
+                }
+                let npc = pc.wrapping_add(op.width());
+                self.pc = npc;
+                if let Err(t) = self.exec_op(mach, op, pc) {
+                    self.pc = pc;
+                    self.trap(t.cause, t.tval);
+                }
+                self.x[0] = 0;
+                self.instret += 1;
+                n += 1;
+                mach.tick(ns);
+                // taken branch, jump or trap: leave the block and re-evaluate
+                if self.pc != npc {
+                    continue 'outer;
+                }
+                pc = npc;
+                i += 1;
             }
         }
-        self.x[0] = 0;
-        self.instret += 1;
+        (n, asleep)
     }
 
-    // ---- RV32C: expand to 32-bit equivalents and dispatch ----
-    fn exec16(&mut self, mach: &mut Machine, c: u16) -> Result<(), Trap> {
-        let cu = c as u32;
-        let op = cu & 3;
-        let f3 = (cu >> 13) & 7;
-        // immediate helpers
-        let r_dp = ((cu >> 2) & 7) as usize + 8; // rd' (quadrant 0)
-        let r_s1p = ((cu >> 7) & 7) as usize + 8; // rs1'
-        match (op, f3) {
-            (0, 0) => {
-                // c.addi4spn: nzuimm[5:4|9:6|2|3] -> addi rd', x2, nzuimm
-                let imm = ((cu >> 1) & 0x3c0) | ((cu >> 7) & 0x30) | ((cu >> 2) & 0x8) | ((cu >> 4) & 0x4);
-                if imm == 0 {
-                    return Err(Trap::ex(EX_ILLEGAL, cu));
+    /// Execute one decoded op. `pc` is the address of the instruction itself;
+    /// `self.pc` has already been advanced past it.
+    fn exec_op(&mut self, mach: &mut Machine, op: Op, pc: u32) -> Result<(), Trap> {
+        let k = op.kind;
+        // Publish the current pc/satp for the bus, which uses them for the
+        // write watchpoint and the device access logs. Only bus-touching ops
+        // can observe them, so the other ~76% of instructions skip the stores.
+        if k.wrapping_sub(dec::K_MEM_FIRST) <= dec::K_MEM_LAST - dec::K_MEM_FIRST {
+            mach.cur_pc = pc;
+            mach.satp = self.csr[CSR_SATP];
+        }
+        let rd = (op.rd & 31) as usize;
+        let rs1 = op.rs1 as usize;
+        let rs2 = op.rs2 as usize;
+        let imm = op.imm as u32;
+        match k {
+            dec::K_ADD => self.x[rd] = self.x[rs1].wrapping_add(self.x[rs2]),
+            dec::K_SUB => self.x[rd] = self.x[rs1].wrapping_sub(self.x[rs2]),
+            dec::K_SLL => self.x[rd] = self.x[rs1] << (self.x[rs2] & 31),
+            dec::K_SLT => self.x[rd] = ((self.x[rs1] as i32) < (self.x[rs2] as i32)) as u32,
+            dec::K_SLTU => self.x[rd] = (self.x[rs1] < self.x[rs2]) as u32,
+            dec::K_XOR => self.x[rd] = self.x[rs1] ^ self.x[rs2],
+            dec::K_SRL => self.x[rd] = self.x[rs1] >> (self.x[rs2] & 31),
+            dec::K_SRA => self.x[rd] = (self.x[rs1] as i32 >> (self.x[rs2] & 31)) as u32,
+            dec::K_OR => self.x[rd] = self.x[rs1] | self.x[rs2],
+            dec::K_AND => self.x[rd] = self.x[rs1] & self.x[rs2],
+            dec::K_ADDI => self.x[rd] = self.x[rs1].wrapping_add(imm),
+            dec::K_SLTI => self.x[rd] = ((self.x[rs1] as i32) < op.imm) as u32,
+            dec::K_SLTIU => self.x[rd] = (self.x[rs1] < imm) as u32,
+            dec::K_XORI => self.x[rd] = self.x[rs1] ^ imm,
+            dec::K_ORI => self.x[rd] = self.x[rs1] | imm,
+            dec::K_ANDI => self.x[rd] = self.x[rs1] & imm,
+            dec::K_SLLI => self.x[rd] = self.x[rs1] << imm,
+            dec::K_SRLI => self.x[rd] = self.x[rs1] >> imm,
+            dec::K_SRAI => self.x[rd] = (self.x[rs1] as i32 >> imm) as u32,
+            dec::K_LUI => self.x[rd] = imm,
+            dec::K_AUIPC => self.x[rd] = pc.wrapping_add(imm),
+            dec::K_BEQ => {
+                if self.x[rs1] == self.x[rs2] {
+                    self.pc = pc.wrapping_add(imm);
                 }
-                let rd = r_dp;
-                self.x[rd] = self.x[2].wrapping_add(imm);
-                Ok(())
             }
-            (0, 2) => {
-                // c.lw: uimm[5:3|2|6]
-                let imm = ((cu << 1) & 0x40) | ((cu >> 7) & 0x38) | ((cu >> 4) & 0x4);
-                let addr = self.x[r_s1p].wrapping_add(imm);
-                let v = self.load(mach, addr, 4, false)?;
-                self.x[r_dp] = v;
-                Ok(())
+            dec::K_BNE => {
+                if self.x[rs1] != self.x[rs2] {
+                    self.pc = pc.wrapping_add(imm);
+                }
             }
-            (0, 6) => {
-                // c.sw
-                let imm = ((cu << 1) & 0x40) | ((cu >> 7) & 0x38) | ((cu >> 4) & 0x4);
-                let addr = self.x[r_s1p].wrapping_add(imm);
-                self.store(mach, addr, 4, self.x[r_dp])
+            dec::K_BLT => {
+                if (self.x[rs1] as i32) < (self.x[rs2] as i32) {
+                    self.pc = pc.wrapping_add(imm);
+                }
             }
-            (1, 0) => {
-                // c.addi / c.nop
-                let rd = ((cu >> 7) & 31) as usize;
-                let imm = sext(((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20), 6);
-                self.x[rd] = self.x[rd].wrapping_add(imm as u32);
-                Ok(())
+            dec::K_BGE => {
+                if (self.x[rs1] as i32) >= (self.x[rs2] as i32) {
+                    self.pc = pc.wrapping_add(imm);
+                }
             }
-            (1, 1) => {
-                // c.jal (RV32)
-                let imm = cj_imm(cu);
-                let target = self.pc.wrapping_sub(2).wrapping_add(imm as u32);
-                self.x[1] = self.pc;
-                self.pc = target;
-                Ok(())
+            dec::K_BLTU => {
+                if self.x[rs1] < self.x[rs2] {
+                    self.pc = pc.wrapping_add(imm);
+                }
             }
-            (1, 2) => {
-                // c.li
-                let rd = ((cu >> 7) & 31) as usize;
-                let imm = sext(((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20), 6);
-                self.x[rd] = imm as u32;
-                Ok(())
+            dec::K_BGEU => {
+                if self.x[rs1] >= self.x[rs2] {
+                    self.pc = pc.wrapping_add(imm);
+                }
             }
-            (1, 3) => {
-                let rd = ((cu >> 7) & 31) as usize;
-                if rd == 2 {
-                    // c.addi16sp
-                    let imm = sext(
-                        ((cu >> 3) & 0x200)
-                            | ((cu >> 2) & 0x10)
-                            | ((cu << 1) & 0x40)
-                            | ((cu << 4) & 0x180)
-                            | ((cu << 3) & 0x20),
-                        10,
-                    );
-                    if imm == 0 {
-                        return Err(Trap::ex(EX_ILLEGAL, cu));
-                    }
-                    self.x[2] = self.x[2].wrapping_add(imm as u32);
-                } else if rd != 0 {
-                    // c.lui
-                    let imm = sext((((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20)) << 12, 18);
-                    self.x[rd] = imm as u32;
+            dec::K_MUL => self.x[rd] = self.x[rs1].wrapping_mul(self.x[rs2]),
+            dec::K_MULH => {
+                self.x[rd] =
+                    (((self.x[rs1] as i32 as i64) * (self.x[rs2] as i32 as i64)) >> 32) as u32
+            }
+            dec::K_MULHSU => {
+                self.x[rd] =
+                    ((self.x[rs1] as i32 as i128 * self.x[rs2] as i128) >> 32) as u64 as u32
+            }
+            dec::K_MULHU => {
+                self.x[rd] = (((self.x[rs1] as u64) * (self.x[rs2] as u64)) >> 32) as u32
+            }
+            dec::K_DIV => {
+                let (a, b) = (self.x[rs1], self.x[rs2]);
+                self.x[rd] = if b == 0 {
+                    u32::MAX
+                } else if a == 0x8000_0000 && b == u32::MAX {
+                    a
                 } else {
-                    return Err(Trap::ex(EX_ILLEGAL, cu));
-                }
-                Ok(())
+                    ((a as i32) / (b as i32)) as u32
+                };
             }
-            (1, 4) => {
-                let f2 = (cu >> 10) & 3;
-                match f2 {
-                    0 | 1 => {
-                        // c.srli / c.srai
-                        let sh = ((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20);
-                        if f2 == 0 {
-                            self.x[r_s1p] = self.x[r_s1p] >> sh;
-                        } else {
-                            self.x[r_s1p] = (self.x[r_s1p] as i32 >> sh) as u32;
-                        }
-                    }
-                    2 => {
-                        // c.andi
-                        let imm = sext(((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20), 6);
-                        self.x[r_s1p] &= imm as u32;
-                    }
-                    _ => {
-                        // register ops
-                        let f6 = cu >> 10 & 0x3f;
-                        match f6 {
-                            0b100011 => match (cu >> 5) & 3 {
-                                0 => self.x[r_s1p] = self.x[r_s1p].wrapping_sub(self.x[r_dp]),
-                                1 => self.x[r_s1p] ^= self.x[r_dp],
-                                2 => self.x[r_s1p] |= self.x[r_dp],
-                                _ => self.x[r_s1p] &= self.x[r_dp],
-                            },
-                            _ => return Err(Trap::ex(EX_ILLEGAL, cu)),
-                        }
-                    }
-                }
-                Ok(())
+            dec::K_DIVU => {
+                let (a, b) = (self.x[rs1], self.x[rs2]);
+                self.x[rd] = if b == 0 { u32::MAX } else { a / b };
             }
-            (1, 5) => {
-                // c.j
-                let imm = cj_imm(cu);
-                self.pc = self.pc.wrapping_sub(2).wrapping_add(imm as u32);
-                Ok(())
+            dec::K_REM => {
+                let (a, b) = (self.x[rs1], self.x[rs2]);
+                self.x[rd] = if b == 0 {
+                    a
+                } else if a == 0x8000_0000 && b == u32::MAX {
+                    0
+                } else {
+                    ((a as i32) % (b as i32)) as u32
+                };
             }
-            (1, 6) | (1, 7) => {
-                // c.beqz / c.bnez
-                // CB imm[8|4:3|7:6|2:1|5] = inst[12|11:10|6:5|4:3|2]
-                let imm = sext(
-                    ((cu >> 4) & 0x100)
-                        | ((cu >> 7) & 0x18)
-                        | ((cu << 1) & 0xc0)
-                        | ((cu >> 2) & 0x6)
-                        | ((cu << 3) & 0x20),
-                    9,
-                );
-                let take = if f3 == 6 { self.x[r_s1p] == 0 } else { self.x[r_s1p] != 0 };
-                if take {
-                    self.pc = self.pc.wrapping_sub(2).wrapping_add(imm as u32);
-                }
-                Ok(())
+            dec::K_REMU => {
+                let (a, b) = (self.x[rs1], self.x[rs2]);
+                self.x[rd] = if b == 0 { a } else { a % b };
             }
-            (2, 0) => {
-                // c.slli
-                let rd = ((cu >> 7) & 31) as usize;
-                let sh = ((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20);
-                self.x[rd] = self.x[rd] << sh;
-                Ok(())
+            // Zkn scalar AES: rd = rs1 ^ transform(rs2.byte[bs]); `imm` is the
+            // byte-lane shift (0/8/16/24).
+            dec::K_AES_ESI => {
+                let b = ((self.x[rs2] >> imm) & 0xff) as usize;
+                self.x[rd] = self.x[rs1] ^ ((AES_SBOX[b] as u32) << imm);
             }
-            (2, 2) => {
-                // c.lwsp
-                let rd = ((cu >> 7) & 31) as usize;
-                if rd == 0 {
-                    return Err(Trap::ex(EX_ILLEGAL, cu));
-                }
-                let imm = ((cu << 4) & 0xc0) | ((cu >> 7) & 0x20) | ((cu >> 2) & 0x1c);
-                let addr = self.x[2].wrapping_add(imm);
-                let v = self.load(mach, addr, 4, false)?;
+            dec::K_AES_ESMI => {
+                let b = ((self.x[rs2] >> imm) & 0xff) as usize;
+                self.x[rd] = self.x[rs1] ^ AES_ENC_MC[b].rotate_left(imm);
+            }
+            dec::K_AES_DSI => {
+                let b = ((self.x[rs2] >> imm) & 0xff) as usize;
+                self.x[rd] = self.x[rs1] ^ ((AES_SBOX_INV[b] as u32) << imm);
+            }
+            dec::K_AES_DSMI => {
+                let b = ((self.x[rs2] >> imm) & 0xff) as usize;
+                self.x[rd] = self.x[rs1] ^ AES_DEC_MC[b].rotate_left(imm);
+            }
+            dec::K_LB => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.x[rd] = self.load(mach, a, 1, true)?;
+            }
+            dec::K_LH => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.x[rd] = self.load(mach, a, 2, true)?;
+            }
+            dec::K_LW => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.x[rd] = self.load(mach, a, 4, true)?;
+            }
+            dec::K_LBU => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.x[rd] = self.load(mach, a, 1, false)?;
+            }
+            dec::K_LHU => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.x[rd] = self.load(mach, a, 2, false)?;
+            }
+            dec::K_SB => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.store(mach, a, 1, self.x[rs2])?;
+            }
+            dec::K_SH => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.store(mach, a, 2, self.x[rs2])?;
+            }
+            dec::K_SW => {
+                let a = self.x[rs1].wrapping_add(imm);
+                self.store(mach, a, 4, self.x[rs2])?;
+            }
+            dec::K_LR => {
+                let a = self.x[rs1];
+                let v = self.load(mach, a, 4, false)?;
+                self.reservation = a;
                 self.x[rd] = v;
-                Ok(())
             }
-            (2, 4) => {
-                let rs2 = ((cu >> 2) & 31) as usize;
-                let rd = ((cu >> 7) & 31) as usize;
-                let bit12 = cu >> 12 & 1;
-                match (bit12, rd == 0, rs2 == 0) {
-                    (0, false, true) => {
-                        // c.jr
-                        self.pc = self.x[rd] & !1;
-                    }
-                    (0, false, false) => {
-                        // c.mv
-                        self.x[rd] = self.x[rs2];
-                    }
-                    (1, true, true) => {
-                        // c.ebreak
-                        return Err(Trap::ex(EX_BREAKPOINT, self.pc.wrapping_sub(2)));
-                    }
-                    (1, false, true) => {
-                        // c.jalr
-                        let t = self.x[rd] & !1;
-                        self.x[1] = self.pc;
-                        self.pc = t;
-                    }
-                    (1, false, false) => {
-                        // c.add
-                        self.x[rd] = self.x[rd].wrapping_add(self.x[rs2]);
-                    }
-                    _ => return Err(Trap::ex(EX_ILLEGAL, cu)),
+            dec::K_SC => {
+                let a = self.x[rs1];
+                if self.reservation == a && a != 0 {
+                    self.store(mach, a, 4, self.x[rs2])?;
+                    self.x[rd] = 0;
+                } else {
+                    self.x[rd] = 1;
                 }
-                Ok(())
+                self.reservation = 0;
             }
-            (2, 6) => {
-                // c.swsp
-                let imm = ((cu >> 7) & 0x3c) | ((cu >> 1) & 0xc0);
-                let addr = self.x[2].wrapping_add(imm);
-                self.store(mach, addr, 4, self.x[((cu >> 2) & 31) as usize])
+            dec::K_AMOSWAP
+            | dec::K_AMOADD
+            | dec::K_AMOXOR
+            | dec::K_AMOAND
+            | dec::K_AMOOR
+            | dec::K_AMOMIN
+            | dec::K_AMOMAX
+            | dec::K_AMOMINU
+            | dec::K_AMOMAXU => {
+                let a = self.x[rs1];
+                let old = self.load(mach, a, 4, false)?;
+                let b = self.x[rs2];
+                let new = match k {
+                    dec::K_AMOSWAP => b,
+                    dec::K_AMOADD => old.wrapping_add(b),
+                    dec::K_AMOXOR => old ^ b,
+                    dec::K_AMOAND => old & b,
+                    dec::K_AMOOR => old | b,
+                    dec::K_AMOMIN => (old as i32).min(b as i32) as u32,
+                    dec::K_AMOMAX => (old as i32).max(b as i32) as u32,
+                    dec::K_AMOMINU => old.min(b),
+                    _ => old.max(b),
+                };
+                self.store(mach, a, 4, new)?;
+                self.x[rd] = old;
             }
-            _ => Err(Trap::ex(EX_ILLEGAL, cu)),
-        }
-    }
-
-    // ---- RV32IMA + Zicsr + privilege ----
-    fn exec32(&mut self, mach: &mut Machine, instr: u32) -> Result<(), Trap> {
-        let opcode = instr & 0x7f;
-        let rd = ((instr >> 7) & 31) as usize;
-        let f3 = (instr >> 12) & 7;
-        let rs1 = ((instr >> 15) & 31) as usize;
-        let rs2 = ((instr >> 20) & 31) as usize;
-        let f7 = instr >> 25;
-        match opcode {
-            0x37 => self.x[rd] = instr & 0xffff_f000,                       // LUI
-            0x17 => self.x[rd] = self.pc.wrapping_sub(4).wrapping_add(instr & 0xffff_f000), // AUIPC
-            0x6f => {
-                // JAL: imm[20|10:1|11|19:12] = instr[31|30:21|20|19:12]
-                let imm = sext(
-                    (instr >> 20 & 0x7fe)
-                        | (instr >> 9 & 0x800)
-                        | (instr & 0xff000)
-                        | (instr >> 11 & 0x100000),
-                    21,
-                );
+            dec::K_JAL => {
                 self.x[rd] = self.pc;
-                self.pc = self.pc.wrapping_sub(4).wrapping_add(imm as u32);
+                self.pc = pc.wrapping_add(imm);
             }
-            0x67 => {
-                // JALR
-                let imm = sext(instr >> 20, 12);
-                let t = self.x[rs1].wrapping_add(imm as u32) & !1;
+            dec::K_JALR => {
+                let t = self.x[rs1].wrapping_add(imm) & !1;
                 self.x[rd] = self.pc;
                 self.pc = t;
             }
-            0x63 => {
-                // branches
-                let imm = sext(
-                    (instr >> 20 & 0x7e0)
-                        | (instr >> 7 & 0x1e)
-                        | (instr << 4 & 0x800)
-                        | (instr >> 19 & 0x1000),
-                    13,
-                );
-                let (a, b) = (self.x[rs1], self.x[rs2]);
-                let take = match f3 {
-                    0 => a == b,
-                    1 => a != b,
-                    4 => (a as i32) < (b as i32),
-                    5 => (a as i32) >= (b as i32),
-                    6 => a < b,
-                    7 => a >= b,
-                    _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
+            dec::K_ECALL => {
+                let cause = match self.prv {
+                    PRV_U => EX_ECALL_U,
+                    PRV_S => EX_ECALL_S,
+                    _ => EX_ECALL_M,
                 };
-                if take {
-                    self.pc = self.pc.wrapping_sub(4).wrapping_add(imm as u32);
+                return Err(Trap::ex(cause, 0));
+            }
+            dec::K_EBREAK => return Err(Trap::ex(EX_BREAKPOINT, pc)),
+            dec::K_MRET => {
+                let m = &mut self.csr[CSR_MSTATUS];
+                let mpie = *m & MSTATUS_MPIE;
+                let mpp = (*m >> 11) & 3;
+                *m = (*m & !(MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP))
+                    | (if mpie != 0 { MSTATUS_MIE } else { 0 })
+                    | MSTATUS_MPIE;
+                self.prv = mpp as u8;
+                self.pc = self.csr[CSR_MEPC];
+                self.reservation = 0;
+            }
+            dec::K_SRET => {
+                if self.prv < PRV_S
+                    || (self.prv == PRV_S && self.csr[CSR_MSTATUS] & MSTATUS_TVM != 0)
+                {
+                    return Err(Trap::ex(EX_ILLEGAL, imm));
+                }
+                let m = &mut self.csr[CSR_MSTATUS];
+                let spie = *m & MSTATUS_SPIE;
+                let spp = *m & MSTATUS_SPP;
+                *m = (*m & !(MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP))
+                    | (if spie != 0 { MSTATUS_SIE } else { 0 })
+                    | MSTATUS_SPIE;
+                self.prv = if spp != 0 { PRV_S } else { PRV_U };
+                self.pc = self.csr[CSR_SEPC];
+                self.reservation = 0;
+            }
+            dec::K_WFI => {
+                self.last_wfi_pc = pc;
+                self.wfi = true;
+            }
+            dec::K_SFENCE => {
+                if self.prv < PRV_S
+                    || (self.prv == PRV_S && self.csr[CSR_MSTATUS] & MSTATUS_TVM != 0)
+                {
+                    return Err(Trap::ex(EX_ILLEGAL, imm));
+                }
+                self.flush_tlb();
+            }
+            dec::K_CSR => {
+                let addr = op.imm as usize;
+                let f3 = op.rs2 as u32;
+                // privilege check: top 2 bits of csr addr encode lowest prv.
+                // VexRiscv ExternalInterruptArray custom CSRs (0x9C0, 0xBC0,
+                // 0xDC0, 0xFC0) are NOT gated by those bits — xous-log writes
+                // 0xBC0 (mim) from S-mode.
+                let custom_irq = matches!(addr, CSR_SIM | CSR_MIM | CSR_SPEND | CSR_MPEND);
+                let raw = ((addr as u32) << 20)
+                    | ((op.rs1 as u32) << 15)
+                    | (f3 << 12)
+                    | ((rd as u32) << 7)
+                    | 0x73;
+                if !custom_irq && ((addr >> 8) & 3) > self.prv as usize {
+                    return Err(Trap::ex(EX_ILLEGAL, raw));
+                }
+                let write = match f3 {
+                    1 | 5 => true,  // CSRRW(I)
+                    _ => rs1 != 0,  // CSRRS/C only write if rs1 != x0
+                };
+                if write && (addr >> 10) & 3 == 3 {
+                    return Err(Trap::ex(EX_ILLEGAL, raw)); // read-only CSR
+                }
+                let old = self.csr_read(addr, mach)?;
+                let src = if f3 >= 5 { rs1 as u32 } else { self.x[rs1] };
+                if write {
+                    let v = match f3 & 3 {
+                        1 => src,
+                        2 => old | src,
+                        _ => old & !src,
+                    };
+                    self.csr_write(addr, v);
+                }
+                if rd != 0 {
+                    self.x[rd] = old;
                 }
             }
-            0x03 => {
-                // loads
-                let imm = sext(instr >> 20, 12);
-                let addr = self.x[rs1].wrapping_add(imm as u32);
-                let (size, sign) = match f3 {
-                    0 => (1, true),
-                    1 => (2, true),
-                    2 => (4, true),
-                    4 => (1, false),
-                    5 => (2, false),
-                    _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                };
-                self.x[rd] = self.load(mach, addr, size, sign)?;
-            }
-            0x23 => {
-                // stores
-                let imm = sext((instr >> 25 << 5) | (instr >> 7 & 31), 12);
-                let addr = self.x[rs1].wrapping_add(imm as u32);
-                let size = match f3 {
-                    0 => 1,
-                    1 => 2,
-                    2 => 4,
-                    _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                };
-                self.store(mach, addr, size, self.x[rs2])?;
-            }
-            0x13 => {
-                // OP-IMM
-                let imm = sext(instr >> 20, 12);
-                let sh = (instr >> 20) & 31;
-                let a = self.x[rs1];
-                self.x[rd] = match f3 {
-                    0 => a.wrapping_add(imm as u32),
-                    1 => {
-                        if f7 != 0 {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                        a << sh
-                    }
-                    2 => ((a as i32) < imm) as u32,
-                    3 => (a < imm as u32) as u32,
-                    4 => a ^ (imm as u32),
-                    5 => {
-                        if f7 == 0x20 {
-                            (a as i32 >> sh) as u32
-                        } else if f7 == 0 {
-                            a >> sh
-                        } else {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                    }
-                    6 => a | (imm as u32),
-                    _ => a & (imm as u32),
-                };
-            }
-            0x33 => {
-                // OP
-                let (a, b) = (self.x[rs1], self.x[rs2]);
-                self.x[rd] = match f7 {
-                    0x00 => match f3 {
-                        0 => a.wrapping_add(b),
-                        1 => a << (b & 31),
-                        2 => ((a as i32) < (b as i32)) as u32,
-                        3 => (a < b) as u32,
-                        4 => a ^ b,
-                        5 => a >> (b & 31),
-                        6 => a | b,
-                        _ => a & b,
-                    },
-                    0x20 => match f3 {
-                        0 => a.wrapping_sub(b),
-                        5 => (a as i32 >> (b & 31)) as u32,
-                        _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                    },
-                    0x01 => {
-                        // M extension
-                        match f3 {
-                            0 => a.wrapping_mul(b),                        // MUL
-                            1 => (((a as i32 as i64) * (b as i32 as i64)) >> 32) as u32, // MULH
-                            2 => ((a as i32 as i128 * b as i128) >> 32) as u64 as u32, // MULHSU
-                            3 => (((a as u64) * (b as u64)) >> 32) as u32, // MULHU
-                            4 => {
-                                if b == 0 {
-                                    u32::MAX
-                                } else if a == 0x8000_0000 && b == u32::MAX {
-                                    a
-                                } else {
-                                    ((a as i32) / (b as i32)) as u32
-                                }
-                            }
-                            5 => {
-                                if b == 0 {
-                                    u32::MAX
-                                } else {
-                                    a / b
-                                }
-                            }
-                            6 => {
-                                if b == 0 {
-                                    a
-                                } else if a == 0x8000_0000 && b == u32::MAX {
-                                    0
-                                } else {
-                                    ((a as i32) % (b as i32)) as u32
-                                }
-                            }
-                            _ => {
-                                if b == 0 {
-                                    a
-                                } else {
-                                    a % b
-                                }
-                            }
-                        }
-                    }
-                    // Zkn scalar AES (VexRiscv AesZknPlugin): aes32esi/esmi/dsi/dsmi.
-                    // Encoding "SS10DM1 rs2 rs1 000 rd 0110011": byte select SS is in
-                    // funct7[6:5] (instr[31:30]), D=instr[27] decrypt, M=instr[26] middle
-                    // round; rs2 is a REAL source register. Semantics:
-                    //   rd = rs1 ^ transform(rs2.byte[bs])   (NOT the ratified-spec form)
-                    // funct7 bits 4,3,0 are the fixed "10...1" pattern, so
-                    // `f7 & 0x19 == 0x11` recognises all twelve encodings at once.
-                    n if n & 0x19 == 0x11 => {
-                        if f3 != 0 {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                        let shamt = ((f7 >> 5) & 3) * 8;
-                        let byte = ((b >> shamt) & 0xff) as usize;
-                        // *si: SBox byte only, placed at byte position.
-                        // *smi: SBox byte through the MixColumns row, rotated into place
-                        // (the row word is a pure function of the input byte: tabled).
-                        let t = match f7 & 0x6 {
-                            0x0 => (AES_SBOX[byte] as u32) << shamt,
-                            0x2 => AES_ENC_MC[byte].rotate_left(shamt),
-                            0x4 => (AES_SBOX_INV[byte] as u32) << shamt,
-                            _ => AES_DEC_MC[byte].rotate_left(shamt),
-                        };
-                        a ^ t
-                    }
-                    _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                };
-            }
-            0x0f => {
-                // FENCE / FENCE.I / VexRiscv custom dcache flush (0x500f):
-                // all NOPs for our single-hart, cache-less core
-            }
-            0x2f => {
-                // A extension
-                let f5 = f7 >> 2;
-                let addr = self.x[rs1];
-                match f5 {
-                    0x02 => {
-                        // LR.W
-                        if f3 != 2 || rs2 != 0 {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                        let v = self.load(mach, addr, 4, false)?;
-                        self.reservation = addr;
-                        self.x[rd] = v;
-                    }
-                    0x03 => {
-                        // SC.W
-                        if f3 != 2 {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                        if self.reservation == addr && addr != 0 {
-                            self.store(mach, addr, 4, self.x[rs2])?;
-                            self.x[rd] = 0;
-                        } else {
-                            self.x[rd] = 1;
-                        }
-                        self.reservation = 0;
-                    }
-                    _ => {
-                        if f3 != 2 {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                        let old = self.load(mach, addr, 4, false)?;
-                        let b = self.x[rs2];
-                        let new = match f5 {
-                            0x01 => b,                             // AMOSWAP
-                            0x00 => old.wrapping_add(b),           // AMOADD
-                            0x04 => old ^ b,                       // AMOXOR
-                            0x0c => old & b,                       // AMOAND
-                            0x08 => old | b,                       // AMOOR
-                            0x10 => (old as i32).min(b as i32) as u32,   // AMOMIN
-                            0x14 => (old as i32).max(b as i32) as u32,   // AMOMAX
-                            0x18 => old.min(b),                    // AMOMINU
-                            0x1c => old.max(b),                    // AMOMAXU
-                            _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                        };
-                        self.store(mach, addr, 4, new)?;
-                        self.x[rd] = old;
-                    }
-                }
-            }
-            0x73 => {
-                // SYSTEM
-                match f3 {
-                    0 => {
-                        let imm = instr >> 20;
-                        match imm {
-                            0x000 => {
-                                // ECALL
-                                let cause = match self.prv {
-                                    PRV_U => EX_ECALL_U,
-                                    PRV_S => EX_ECALL_S,
-                                    _ => EX_ECALL_M,
-                                };
-                                return Err(Trap::ex(cause, 0));
-                            }
-                            0x001 => return Err(Trap::ex(EX_BREAKPOINT, self.pc.wrapping_sub(4))),
-                            0x302 => {
-                                // MRET
-                                let m = &mut self.csr[CSR_MSTATUS];
-                                let mpie = *m & MSTATUS_MPIE;
-                                let mpp = (*m >> 11) & 3;
-                                *m = (*m & !(MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP))
-                                    | (if mpie != 0 { MSTATUS_MIE } else { 0 })
-                                    | MSTATUS_MPIE;
-                                self.prv = mpp as u8;
-                                self.pc = self.csr[CSR_MEPC];
-                                self.reservation = 0;
-                            }
-                            0x102 => {
-                                // SRET
-                                if self.prv < PRV_S
-                                    || (self.prv == PRV_S
-                                        && self.csr[CSR_MSTATUS] & MSTATUS_TVM != 0)
-                                {
-                                    return Err(Trap::ex(EX_ILLEGAL, instr));
-                                }
-                                let m = &mut self.csr[CSR_MSTATUS];
-                                let spie = *m & MSTATUS_SPIE;
-                                let spp = *m & MSTATUS_SPP;
-                                *m = (*m & !(MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP))
-                                    | (if spie != 0 { MSTATUS_SIE } else { 0 })
-                                    | MSTATUS_SPIE;
-                                self.prv = if spp != 0 { PRV_S } else { PRV_U };
-                                self.pc = self.csr[CSR_SEPC];
-                                self.reservation = 0;
-                            }
-                            0x105 => {
-                                // WFI
-                                self.last_wfi_pc = self.pc.wrapping_sub(4);
-                                self.wfi = true;
-                            }
-                            0x120 => {
-                                // SFENCE.VMA
-                                if self.prv < PRV_S
-                                    || (self.prv == PRV_S
-                                        && self.csr[CSR_MSTATUS] & MSTATUS_TVM != 0)
-                                {
-                                    return Err(Trap::ex(EX_ILLEGAL, instr));
-                                }
-                                self.flush_tlb();
-                            }
-                            0x002 => {
-                                // URET (N extension rarely used; treat as illegal)
-                                return Err(Trap::ex(EX_ILLEGAL, instr));
-                            }
-                            _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                        }
-                    }
-                    1 | 2 | 3 | 5 | 6 | 7 => {
-                        // CSR ops
-                        let addr = (instr >> 20) as usize & 0xfff;
-                        // privilege check: top 2 bits of csr addr encode lowest prv.
-                        // VexRiscv ExternalInterruptArray custom CSRs (0x9C0,
-                        // 0xBC0, 0xDC0, 0xFC0) are NOT gated by those bits —
-                        // xous-log writes 0xBC0 (mim) from S-mode.
-                        let custom_irq = matches!(addr, CSR_SIM | CSR_MIM | CSR_SPEND | CSR_MPEND);
-                        if !custom_irq && ((addr >> 8) & 3) > self.prv as usize {
-                            return Err(Trap::ex(EX_ILLEGAL, instr));
-                        }
-                        let write = match f3 {
-                            1 | 5 => true,              // CSRRW(I)
-                            _ => rs1 != 0,              // CSRRS/C only write if rs1 != x0
-                        };
-                        if write && (addr >> 10) & 3 == 3 {
-                            return Err(Trap::ex(EX_ILLEGAL, instr)); // read-only CSR
-                        }
-                        let old = self.csr_read(addr, mach)?;
-                        let src = if f3 >= 5 { rs1 as u32 } else { self.x[rs1] };
-                        if write {
-                            let v = match f3 & 3 {
-                                1 => src,
-                                2 => old | src,
-                                _ => old & !src,
-                            };
-                            self.csr_write(addr, v);
-                        }
-                        if rd != 0 {
-                            self.x[rd] = old;
-                        }
-                    }
-                    _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
-                }
-            }
-            _ => return Err(Trap::ex(EX_ILLEGAL, instr)),
+            // FENCE and the VexRiscv custom dcache flush are NOPs for this
+            // single-hart, cache-less core; FENCE.I additionally means the
+            // decoded blocks may no longer match memory.
+            dec::K_FENCE => {}
+            dec::K_FENCEI => mach.invalidate_code(),
+            _ => return Err(Trap::ex(EX_ILLEGAL, imm)),
         }
         Ok(())
     }
@@ -1300,24 +1276,3 @@ static AES_SBOX_INV: [u8; 256] = [
     0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
     0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
 ];
-
-#[inline]
-fn sext(v: u32, bits: u32) -> i32 {
-    let shift = 32 - bits;
-    ((v << shift) as i32) >> shift
-}
-
-#[inline]
-fn cj_imm(cu: u32) -> i32 {
-    sext(
-        ((cu >> 1) & 0x800)
-            | ((cu >> 7) & 0x10)
-            | ((cu >> 1) & 0x300)
-            | ((cu << 2) & 0x400)
-            | ((cu >> 1) & 0x40)
-            | ((cu << 1) & 0x80)
-            | ((cu >> 2) & 0xe)
-            | ((cu << 3) & 0x20),
-        12,
-    )
-}

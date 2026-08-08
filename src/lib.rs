@@ -3,6 +3,7 @@
 
 pub mod bus;
 pub mod cpu;
+pub mod dec;
 
 use bus::devices::sh1107;
 use bus::Machine;
@@ -44,6 +45,12 @@ pub struct Emulator {
     pub lastcall: Option<Box<[[u32; 8]]>>,
     /// global instruction counter, only maintained while `lastpc` is on
     pub insn_ctr: u64,
+    /// Tier B: how many instructions may run between device-interrupt-line
+    /// samples. 64 is the historical (and default) cadence and is what the
+    /// golden console output was recorded with; raising it changes *when* an
+    /// IRQ is taken and therefore the emulated timeline. Opt in with
+    /// `emu_set_fast`.
+    irq_sample_every: u32,
     kick1_dumped: bool,
 }
 
@@ -62,6 +69,7 @@ impl Emulator {
             lastpc: None,
             lastcall: None,
             insn_ctr: 0,
+            irq_sample_every: 64,
         });
         // OWC slot 81 (BoardType = 2/Oem) is initialized in the Soc's owc
         // shadow array — no RRAM preload needed.
@@ -225,6 +233,26 @@ pub extern "C" fn emu_run(e: *mut Emulator, max_insns: u32, ns_per_insn: u32) ->
     let mut asleep = 0;
     let mut mip = 0;
     let brk = e.break_pc;
+    // Fast path: no breakpoint, no pc patches and no last-pc tracing, so the
+    // whole per-instruction preamble collapses and the CPU can run decoded
+    // blocks. Instruction-for-instruction identical to the loop below (see
+    // `Cpu::run_slice`); the debug loop stays as the reference.
+    if brk == 0 && e.patches.is_empty() && e.lastpc.is_none() {
+        let step = e.irq_sample_every;
+        let ns = ns_per_insn as u64;
+        let mut i = 0u32;
+        while i < max_insns {
+            let budget = step.min(max_insns - i);
+            let mip = e.mip_ext();
+            let (n, a) = e.cpu.run_slice(&mut e.mach, mip, budget, ns);
+            i += n;
+            asleep = a;
+        }
+        e.mach.settle();
+        e.dump_kick1();
+        e.sync_host();
+        return asleep;
+    }
     for i in 0..max_insns {
         if brk != 0 && e.cpu.pc == brk {
             return 2; // breakpoint hit
@@ -275,6 +303,24 @@ pub extern "C" fn emu_run(e: *mut Emulator, max_insns: u32, ns_per_insn: u32) ->
     e.dump_kick1();
     e.sync_host();
     asleep
+}
+
+/// **Tier B, opt-in, OFF by default.** Widen the device-interrupt sampling
+/// window from 64 instructions to 4096. This is the one knob that is *not*
+/// semantically transparent: an IRQ raised by a peripheral is noticed later, so
+/// the emulated timeline shifts and the golden console output changes. Only for
+/// throughput-only uses (fast-forwarding to a state, headless soak runs); the
+/// default 64 stays the regression oracle.
+#[no_mangle]
+pub extern "C" fn emu_set_fast(e: *mut Emulator, on: bool) {
+    unsafe { &mut *e }.irq_sample_every = if on { 4096 } else { 64 };
+}
+
+/// Debug/perf instrumentation: how many times decoded code had to be thrown
+/// away (fence.i, dcache flush, a write or DMA landing on a code page).
+#[no_mangle]
+pub extern "C" fn emu_code_inval(e: *mut Emulator) -> u64 {
+    unsafe { &*e }.mach.code_inval
 }
 
 #[no_mangle]
