@@ -2099,3 +2099,115 @@ cache line in 25 peripherals every 64 instructions is worth more.
 - The `stat_blocks` counter no longer counts a resumption as a block entry, so
   "instructions per block entry" now means what it says. Comparisons with the
   12.6 figure in the previous entry are apples-to-oranges.
+
+## 2026-08-09 — PORTING agent-DATA ONTO THE BLOCK ENGINE (agent-PORT)
+
+agent-DATA won 1.10-1.18x with six optimizations, measured on the **old
+per-instruction interpreter**. Its branch (`worktree-agent-a27968e2d030f74de`,
+six commits on top of `313fc28`) does not merge — 31 conflicts across 4 files —
+so the ideas were re-applied one at a time and **re-measured on today's tree**.
+
+**Landed 1.058x at 3e9 / 1.071x at 1e9 from three of the six. The other three
+measure at or below the noise floor and were dropped.** Golden md5
+`1550bd17ceb9d6815fa4df7372c06ca8` unchanged throughout.
+
+### The headline: the block engine already collected most of that win
+
+Every dropped optimization targets work the decoded-block engine deleted —
+per-instruction fetch, decode, dispatch, and the state those touched. Every
+kept one is on the **data path** (`load`/`store` -> `translate`) or on **block
+entry**, neither of which the block engine changed. That is the whole pattern,
+and it is worth remembering before porting any other pre-block-engine perf work.
+
+| # | agent-DATA's idea | its old win | measured now | verdict |
+|---|---|---|---|---|
+| 1 | contiguous memory arena (`Machine::mem`) | part of its 1.10-1.18x | **0.993x** @3e9, 0.994x @1e9 | dropped |
+| 2 | hot CSRs out of the 16 KiB array + `Cpu` layout | " | **1.000x** @3e9, 1.008x @1e9 | dropped |
+| 3 | narrow `Trap` to one u32 | " | **0.994x** @3e9, 0.997x @1e9 | dropped |
+| 4 | bare-mode (translation-off) page cache | " | **1.015x** @3e9, 1.016x @1e9 | **kept** |
+| 5 | inline `translate`'s hits, walk out of line | 1.01x | **1.030x** @3e9, 1.042x @1e9 | **kept** |
+| 6 | one-word fetch tag (`fc_tag`) | 1.04x | **1.026x** @3e9, 1.027x @1e9 | **kept** |
+| | combined (4+5+6) | | **1.058x** @3e9, 1.071x @1e9 | |
+
+### Measurement method, and the control that makes the table readable
+
+Paired concurrent, comparing **user CPU**, base and opt launched side by side —
+the method PROGRESS_LOG already settles on, and the right one here because
+every variant's working set is within a few hundred bytes of the base's.
+5 reps at 1e9 and 4-5 reps at 3e9 for each row.
+
+**The control matters more than any single row: the base binary measured
+against a byte-identical copy of itself gives 1.005x at 1e9 (0.983-1.019, 5
+pairs) and 1.000x at 3e9 (0.996-1.010, 4 pairs).** That is the noise floor, and
+it is what turns "0.994x" from a puzzling result into a clear one. **Run the A/A
+control before believing a sub-2% number on this box** — it costs one extra
+benchmark and it is the difference between reporting a wash and reporting a
+regression. The three dropped rows sit at or just below the floor; the three
+kept rows sit clearly above it, every individual rep included.
+
+The CSR-layout row also got the second method the brief asked for (alternating,
+user CPU, 6 reps at 1e9): median per-rep ratio **0.976x**, agreeing with the
+paired result. Its min-per-variant statistic says 0.766x purely because rep 1's
+base run landed in a fast host window — the pathology recorded two entries
+above, reproduced exactly.
+
+### What landed
+
+- **`2b32adb` -> bare-mode page cache.** 16-entry direct-mapped, keyed on the
+  physical page number, consulted in `translate`'s `!use_vm` branch. Needs no
+  invalidation condition — the physical map is fixed after `Machine::new` —
+  and is cleared in `flush_tlb` only so a cached host page cannot outlive its
+  `Machine`. agent-DATA's instrumentation of the full boot still stands: 15.9%
+  of translations run bare (every M-mode trap handler, and the whole loader),
+  99.2% hit rate at 16 entries against 81.4% at one. **This is not the L0
+  micro-TLB, which two agents independently measured as dead.**
+- **`81b9911` -> `#[inline(always)] translate` + `#[inline(never)]
+  translate_walk`.** This ports *better* than it measured originally (1.01x ->
+  1.030x) for the same reason the others port worse: on the old interpreter
+  `translate`'s call overhead was diluted by a per-instruction fetch, decode and
+  dispatch chain that no longer exists. It is now a much larger share of what is
+  left.
+- **`c1dfd94`'s fetch-tag half -> `fc_tag: u64` = satp:page:prv.** One load and
+  compare instead of four, and one store to invalidate. **The handover
+  predicted this one was obsolete** on the grounds that block execution bypasses
+  the fetch path. It is not: `fetch_page` runs on every block entry, and one of
+  the four compares it replaced was a load out of the 16 KiB `csr` array. Kept
+  the tag, dropped the `HotCsr` reorder that shared the commit.
+
+### What was dropped, and why the mechanism stopped paying
+
+- **The arena (`cf4918f`).** Motivation was that a hot access chased
+  `regions[i].data`'s own ptr and len — four dependent loads before a guest
+  byte. Fully implemented (bus.rs + soc.rs `MemView` + cpu.rs, with the UDMA
+  `dma_lo`/`dma_hi` tracking and the clock-in-`Soc` change both preserved) and
+  measured at **0.993x**: the indirection it removes is permanently L1-resident,
+  and the `slot & PAGE_OFF` mask it adds to every access costs about as much.
+  By far the most invasive of the six and the only one touching three files.
+- **Hot CSRs + `Cpu` layout (`8d119f4`).** `satp` and `mstatus` are the only
+  CSRs the hot path reads, and only ~3 lines of the 16 KiB array are ever
+  touched, so they never leave L1. Re-measured a second time **in combination
+  with the three keepers** (in case the inlined `translate` and `fc_tag_for`
+  changed the picture): **1.000x at 3e9**. Dropped twice.
+- **Narrow `Trap` (`6bbe3b0`).** The ABI change is real — `exec_op` shrank from
+  0x1a2a to 0x196e bytes, i.e. the `sret` store/reload pairs are gone — but at
+  ~45 cycles per emulated instruction, one store-to-load-forwarded stack slot is
+  not measurable. Also re-tested in combination with the keepers: **0.994x**.
+
+### Also landed
+
+`src/bin/prof.rs` (from `cf4918f`, unchanged): self-sampling profiler, SIGPROF +
+ITIMER_PROF with RIP out of the ucontext. `perf` is refused here
+(`perf_event_paranoid=4`) and gdb cannot attach (`ptrace_scope=1`), so this is
+the only way to see where the interpreter's time goes. It was referenced as
+"already in the tree" and was not.
+
+### Verification of this pass
+
+- `boot_test 3000000000` md5 `1550bd17ceb9d6815fa4df7372c06ca8` — verified after
+  every one of the three landed commits, and by the benchmark harness itself on
+  all 14 of its 3e9 runs.
+- `cargo test` and `cargo test --release`: 32 passed, 0 failed.
+- `python3 tools/rv32diff.py | difftest`: 8000 cases, 0 mismatches.
+- `./check_boot.sh`: all 9 milestones PASS, no `panicked`, and
+  `web/baomulator.wasm` matches a fresh build (rebuilt and committed).
+- `cargo build --release --target wasm32-unknown-unknown`: clean.
