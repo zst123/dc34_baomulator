@@ -78,6 +78,91 @@ if you need to see text.
 Regression check: `./check_boot.sh` (unit tests + differential test + boot
 milestones).
 
+## Benchmarking the browser build
+
+`boot_test` measures the **native** binary. The browser is the product, and wasm
+throughput is not the same number — measure it directly.
+
+### One click, in your own browser
+
+```sh
+./serve.sh
+```
+
+then open **<http://localhost:8000/bench.html>** and press **Run benchmark**.
+
+It boots the real firmware from reset, runs `emu_run` in 1,000,000-instruction
+slices at 10 ns/instruction — exactly what `boot_test` does — and reports
+instructions/second, a per-slice throughput graph, and the tail of the emulator
+console so you can check the run actually booted rather than spinning in a trap.
+
+Two knobs matter:
+
+- **warm-up instructions** are run untimed. They cover module instantiation, the
+  engine tiering the wasm up from its baseline compiler, and the loader/kernel
+  handoff, so the measured window is steady-state emulation. 100M is a
+  reasonable floor; at 5M you are still timing the loader.
+- **measured instructions** is the timed window. 200M takes well under a minute.
+
+Set warm-up to 0 if you want to time the cold boot instead.
+
+### Scripted, with the number on stdout
+
+```sh
+# print a URL and wait for you to open it in whichever browser you want to measure
+python3 tools/wasmbench.py
+
+# or let it drive a browser itself
+python3 tools/wasmbench.py --browser /snap/bin/firefox --headless \
+    --wasm baomulator.wasm --warmup 100000000 --insns 200000000
+```
+
+The page POSTs its result back to the script's own server, so a browser run
+produces a line on stdout instead of a number you have to read off a screen.
+Results are appended to `bench-results.jsonl` (`--no-record` to skip). Drop a
+second module into `web/` and pass `--wasm other.wasm` to A/B two builds through
+the same engine.
+
+**Headless Firefox needs three workarounds**, all of which `wasmbench.py`
+applies for you — without them it starts and then does nothing at all, with no
+error message:
+
+- `MOZ_HEADLESS_WIDTH`/`HEIGHT` plus `gfx.webrender.software`; otherwise the
+  software compositor logs `RenderCompositorSWGL failed mapping default
+  framebuffer` and never loads the page;
+- a profile that is **not** a dot-directory under `$HOME` — a snap-confined
+  Firefox cannot read those, and hangs before it prints anything;
+- a **fresh** profile, and no leftover Firefox from a previous run: a browser
+  killed mid-run leaves both a profile lock and a profile state that wedge the
+  next launch silently. `pgrep -f benchprofile` and kill before re-running.
+
+Do not benchmark while a native build or `boot_test` is running — this is a
+4-core VM and the numbers move by more than the effect you are looking for.
+
+### Does the real page still boot?
+
+```sh
+python3 tools/wasmbench.py --browser /snap/bin/firefox --headless \
+    --page selfcheck.html --no-record
+```
+
+Loads `index.html` itself — the committed wasm, `main.js`, the real firmware —
+and reports which boot milestones its console reached, plus the status line and
+console tail. Everything else in the repo checks the native binary, so this is
+the only thing that catches a browser-only regression.
+
+### Inspecting the module without running it
+
+```sh
+python3 tools/wasmstat.py web/baomulator.wasm --top 20
+python3 tools/wasmstat.py web/baomulator.wasm --func run_slice
+python3 tools/wasmstat.py old.wasm --diff web/baomulator.wasm
+```
+
+Section breakdown, function sizes resolved through the name section, which
+post-MVP wasm features the codegen actually emitted, and an opcode histogram for
+a named function. No wabt or binaryen needed.
+
 ## Troubleshooting
 
 - **Blank page / wasm errors** — you opened `file://`; use `./serve.sh`.

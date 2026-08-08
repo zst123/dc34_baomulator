@@ -20,15 +20,29 @@ const CONFIG = {
   wasm: "baomulator.wasm",
   // virtual ns per executed instruction (100 MHz core)
   nsPerInsn: 10,
-  // instruction budget per inner step
-  sliceInsns: 250_000,
+  // wall-clock budget for emulation inside one animation frame
+  frameBudgetMs: 12,
+  // `emu_run` is synchronous, so the frame overruns by however long the last
+  // slice takes. A fixed 250k-instruction slice was that whole budget and more:
+  // measured in Firefox (see tools/wasmbench.py) the core runs ~10-14 MIPS, so
+  // 250k instructions is 18-24 ms — one slice already blew a 12 ms budget, and
+  // on a phone at a few MIPS it is most of a second. The slice is therefore
+  // sized from the throughput actually observed, aiming at a quarter of the
+  // budget so the overrun is bounded by 3 ms instead of a whole slice.
+  sliceTargetFraction: 0.25,
+  minSliceInsns: 10_000,
+  maxSliceInsns: 1_000_000,
+  // characters of console kept in the DOM (the wasm side is capped separately)
+  consoleMaxChars: 200_000,
 };
 
 let E = 0;
 let wasm = null;
 let running = true;
-let lastInsnTotal = 0;
 let lastRateT = 0;
+let insnsPerMs = 0;        // observed emulation throughput
+let sliceInsns = 50_000;   // retuned every frame from `insnsPerMs`
+let consoleText = "";      // mirror of the console DOM, kept bounded
 const statusEl = document.getElementById("status");
 const consoleEl = document.getElementById("console");
 const lcd = document.getElementById("lcd");
@@ -60,8 +74,18 @@ async function boot() {
 function tick() {
   if (running) {
     const t0 = performance.now();
-    while (performance.now() - t0 < 12) {
-      wasm.emu_run(E, CONFIG.sliceInsns, CONFIG.nsPerInsn);
+    let ran = 0, elapsed = 0;
+    do {
+      wasm.emu_run(E, sliceInsns, CONFIG.nsPerInsn);
+      ran += sliceInsns;
+      elapsed = performance.now() - t0;
+    } while (elapsed < CONFIG.frameBudgetMs);
+    if (elapsed > 0) {
+      // Smooth the estimate: a single frame that lost the CPU to something
+      // else must not collapse the slice to the floor for the next one.
+      insnsPerMs = insnsPerMs ? insnsPerMs * 0.8 + (ran / elapsed) * 0.2 : ran / elapsed;
+      sliceInsns = Math.min(CONFIG.maxSliceInsns, Math.max(CONFIG.minSliceInsns,
+        Math.round(insnsPerMs * CONFIG.frameBudgetMs * CONFIG.sliceTargetFraction)));
     }
   }
   if (wasm.emu_fb_take_dirty(E)) {
@@ -78,7 +102,14 @@ function drainConsole() {
   const len = wasm.emu_console_len(E);
   if (len > 0) {
     const bytes = new Uint8Array(wasm.memory.buffer, wasm.emu_console_ptr(E), len);
-    consoleEl.textContent += new TextDecoder().decode(bytes);
+    // The wasm side caps its own buffer, but the DOM side never did: a tab left
+    // running accumulated every byte the guest ever printed into one text node,
+    // and each drain recopied the lot. Keep a bounded tail instead.
+    consoleText += new TextDecoder().decode(bytes);
+    if (consoleText.length > CONFIG.consoleMaxChars) {
+      consoleText = consoleText.slice(-CONFIG.consoleMaxChars);
+    }
+    consoleEl.textContent = consoleText;
     consoleEl.scrollTop = consoleEl.scrollHeight;
     wasm.emu_console_clear(E);
   }
@@ -87,7 +118,8 @@ function drainConsole() {
     lastRateT = t;
     statusEl.textContent =
       `pc=0x${wasm.emu_dbg_pc(E).toString(16).padStart(8, "0")} ` +
-      `t=${(Number(wasm.emu_time_ns(E)) / 1e9).toFixed(1)}s`;
+      `t=${(Number(wasm.emu_time_ns(E)) / 1e9).toFixed(1)}s ` +
+      `${(insnsPerMs / 1000).toFixed(1)} MIPS`;
   }
 }
 
