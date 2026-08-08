@@ -477,6 +477,10 @@ pub extern "C" fn emu_stat_builds(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.
 pub extern "C" fn emu_stat_irq_recomputes(e: *mut Emulator) -> u64 {
     unsafe { &*e }.mach.soc.irq_recomputes
 }
+/// How many interrupt-sampling windows resumed inside the block they had cut in
+/// half, instead of entering (and building) a block starting in its middle.
+#[no_mangle]
+pub extern "C" fn emu_stat_resumes(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_resumes }
 
 #[no_mangle]
 pub extern "C" fn emu_time_ns(e: *mut Emulator) -> u64 {

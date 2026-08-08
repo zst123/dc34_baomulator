@@ -70,11 +70,12 @@ fn main() {
     println!();
     if std::env::var("BAOSTATS").is_ok() {
         println!(
-            "stats: blocks={} builds={} code_inval={} irq_recomputes={}",
+            "stats: blocks={} builds={} code_inval={} irq_recomputes={} resumes={}",
             baomulator::emu_stat_blocks(e),
             baomulator::emu_stat_builds(e),
             baomulator::emu_code_inval(e),
-            baomulator::emu_stat_irq_recomputes(e)
+            baomulator::emu_stat_irq_recomputes(e),
+            baomulator::emu_stat_resumes(e)
         );
     }
     println!("wfi={} scause={:#x} sepc={:#x} stval={:#x} satp={:#x} sim={:#x}",

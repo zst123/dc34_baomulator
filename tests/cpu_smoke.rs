@@ -306,3 +306,45 @@ fn run_slice_matches_step_instruction_for_instruction() {
     assert_eq!(a.x[2], 55, "sum 10..1");
     assert_eq!(a.x[10], 0x11);
 }
+
+#[test]
+fn run_slice_resumes_mid_block_exactly() {
+    // `emu_run` cuts the run into interrupt-sampling windows, which land in the
+    // *middle* of a decoded block far more often than not; `run_slice` saves the
+    // position and carries on there next time. Chopping the same program at
+    // every window size from 1 to 17 must produce the identical machine — and
+    // the identical virtual clock, since device time is batched inside a block
+    // and the cut flushes it.
+    let prog = [
+        i(0x13, 1, 0, 0, 40),    // addi x1, x0, 40
+        i(0x13, 2, 0, 0, 0),     // addi x2, x0, 0
+        r(0x33, 2, 0, 2, 1, 0),  // add  x2, x2, x1    <- loop body
+        i(0x13, 1, 0, 1, -1),    // addi x1, x1, -1
+        b(0x63, 1, 1, 0, -8),    // bne  x1, x0, -8
+        u(0x17, 7, 1),           // auipc x7, 1
+        j(0x6f, 8, 8),           // jal  x8, +8
+        i(0x13, 9, 0, 0, 0x77),  // (jumped over)
+        i(0x13, 10, 0, 0, 0x11), // addi x10, x0, 0x11
+        j(0x6f, 0, 0),           // jal  x0, 0   (spin here)
+    ];
+    const N: u32 = 300;
+    let (mut a, mut ma) = setup(&prog, &[]);
+    for _ in 0..N {
+        a.step(&mut ma, 0);
+        ma.tick(10);
+    }
+    for window in 1..=17u32 {
+        let (mut c, mut mb) = setup(&prog, &[]);
+        let mut done = 0;
+        while done < N {
+            let (got, _) = c.run_slice(&mut mb, 0, window.min(N - done), 10);
+            assert!(got > 0, "run_slice made no progress at window {window}");
+            done += got;
+        }
+        assert_eq!(done, N, "window {window}");
+        assert_eq!(a.pc, c.pc, "pc, window {window}");
+        assert_eq!(a.instret, c.instret, "instret, window {window}");
+        assert_eq!(a.x, c.x, "registers, window {window}");
+        assert_eq!(ma.time_ns(), mb.time_ns(), "virtual clock, window {window}");
+    }
+}
