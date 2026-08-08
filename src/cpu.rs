@@ -119,6 +119,11 @@ const NO_REGION: u32 = u32::MAX;
 
 const TLB_SIZE: usize = 64;
 
+/// Entries in the translation-off page cache (see `translate`). Direct-mapped
+/// on the physical page number; agent-DATA measured 99.2% hits at 16 entries
+/// against 81.4% at one, over the full 3e9 boot.
+const BARE_SIZE: usize = 16;
+
 // ---- decoded-block cache ----
 
 /// Direct-mapped block table size (entries). Blocks are keyed by the PHYSICAL
@@ -181,6 +186,13 @@ pub struct Cpu {
     pub pc_ring_pos: usize,
     /// debug: record every pc into `pc_ring` (see `step`). Off by default.
     pub pc_ring_on: bool,
+    /// Translation-off page cache: physical page number → `page_slice` result.
+    /// Needs no invalidation condition — the physical map is fixed after
+    /// `Machine::new` — but `flush_tlb` clears it anyway so a cached host page
+    /// can never outlive the `Machine` it came from.
+    bare_tag: [u32; BARE_SIZE],
+    bare_region: [u32; BARE_SIZE],
+    bare_roff: [u32; BARE_SIZE],
     tlb_i: [TlbEntry; TLB_SIZE],
     tlb_d: [TlbEntry; TLB_SIZE],
     /// Instruction-fetch page cache. Valid only while (vpn, satp, prv) all
@@ -231,6 +243,9 @@ impl Cpu {
             pc_ring: [0; 4096],
             pc_ring_pos: 0,
             pc_ring_on: false,
+            bare_tag: [u32::MAX; BARE_SIZE],
+            bare_region: [NO_REGION; BARE_SIZE],
+            bare_roff: [0; BARE_SIZE],
             tlb_i: [TlbEntry::default(); TLB_SIZE],
             tlb_d: [TlbEntry::default(); TLB_SIZE],
             fc_valid: false,
@@ -265,6 +280,11 @@ impl Cpu {
             e.valid = false;
         }
         self.fc_valid = false;
+        // Not strictly required — `bare_*` is keyed on a *physical* page and
+        // the memory map never changes after `Machine::new` — but clearing it
+        // here means no cached host page can outlive the `Machine` it came from
+        // if a Cpu is ever reused (the debug harnesses build both together).
+        self.bare_tag = [u32::MAX; BARE_SIZE];
         // A saved mid-block position is keyed on the *virtual* pc, so it only
         // means anything while the mapping that produced it stands.
         self.resume_pc = 0;
@@ -283,7 +303,22 @@ impl Cpu {
         let satp = self.csr[CSR_SATP];
         let use_vm = satp & 0x8000_0000 != 0 && self.prv <= PRV_S;
         if !use_vm {
+            // Translation off: `page_slice` is a pure function of the fixed
+            // memory map, so cache it. This is not a rare path — every M-mode
+            // trap handler and the whole loader run bare — and each call
+            // otherwise re-ran the OWC range test, the addr>>16 region lookup
+            // and the page-fit test, four dependent loads deep.
+            let vpn = vaddr >> 12;
+            let i = (vpn as usize) & (BARE_SIZE - 1);
+            if self.bare_tag[i] == vpn {
+                self.xl_region = self.bare_region[i];
+                self.xl_roff = self.bare_roff[i];
+                return Ok(vaddr);
+            }
             let (region, roff) = mach.page_slice(vaddr).unwrap_or((NO_REGION, 0));
+            self.bare_tag[i] = vpn;
+            self.bare_region[i] = region;
+            self.bare_roff[i] = roff;
             self.xl_region = region;
             self.xl_roff = roff;
             return Ok(vaddr);
