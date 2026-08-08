@@ -560,12 +560,25 @@ impl Cpu {
         Ok(())
     }
 
+    /// Wake mask consulted while parked in WFI: the device-driven bits that can
+    /// end the sleep.
+    const WFI_WAKE: u32 = (1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_S_EXT);
+
+    /// True if `step` would find the CPU still asleep, i.e. it is in WFI and no
+    /// enabled interrupt is pending. Exactly the test `step` makes below; split
+    /// out so `emu_run` can collapse a whole run of sleeping instructions
+    /// (nothing observable changes until `mip_ext` does).
+    #[inline]
+    pub fn wfi_blocked(&self, mip_ext: u32) -> bool {
+        self.wfi && (self.csr[CSR_MIP] | (mip_ext & Self::WFI_WAKE)) & self.csr[CSR_MIE] == 0
+    }
+
     /// Execute one instruction (or take a pending interrupt). `mip_ext` carries
     /// device-driven interrupt pending bits (MTIP/MEIP/MSIP/SEIP).
     pub fn step(&mut self, mach: &mut Machine, mip_ext: u32) {
         if self.wfi {
             // sleep until any enabled interrupt is pending
-            let merged = self.csr[CSR_MIP] | (mip_ext & ((1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_S_EXT)));
+            let merged = self.csr[CSR_MIP] | (mip_ext & Self::WFI_WAKE);
             if merged & self.csr[CSR_MIE] == 0 {
                 self.instret += 1;
                 return; // still asleep
@@ -587,6 +600,10 @@ impl Cpu {
             self.pc_ring[self.pc_ring_pos & 4095] = pc0;
             self.pc_ring_pos = self.pc_ring_pos.wrapping_add(1);
         }
+        // Debug context for device-side logs (watchpoints, BIO trace, OLED
+        // caller ring). Two stores per instruction; gating them behind a
+        // runtime flag was tried and measured no faster, so they stay
+        // unconditional — see PROGRESS_LOG.
         mach.cur_pc = pc0;
         mach.satp = self.csr[CSR_SATP];
         // fast path: whole instruction word from the cached fetch page

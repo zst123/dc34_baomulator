@@ -52,6 +52,10 @@ pub struct Soc {
     stubs: Vec<StubRegs>,
     /// Deferred device time: nanoseconds handed to `tick` since the last
     /// `settle`, and the number of `tick` calls they arrived in. See `settle`.
+    /// Virtual clock: `settled_ns` is what the peripherals have already
+    /// absorbed, `pend_ns`/`pend_calls` the deferred remainder. They live
+    /// together so the per-instruction `tick` touches one cache line.
+    settled_ns: u64,
     pend_ns: u64,
     pend_calls: u64,
 }
@@ -158,6 +162,7 @@ impl Soc {
                 StubRegs::new(0xe001_9000, 0x1000, "mb_client"),
                 StubRegs::new(0xe001_a000, 0x1000, "resetvalue"),
             ],
+            settled_ns: 0,
             pend_ns: 0,
             pend_calls: 0,
         }
@@ -506,6 +511,14 @@ impl Soc {
         self.pend_calls += 1;
     }
 
+    /// `tick` applied `calls` times, totalling `ns` nanoseconds — the deferred
+    /// state is just this (sum, count) pair, so batching is exact.
+    #[inline]
+    pub fn tick_n(&mut self, ns: u64, calls: u64) {
+        self.pend_ns += ns;
+        self.pend_calls += calls;
+    }
+
     /// Flush deferred time into the peripherals and re-propagate the
     /// cross-device wires.
     ///
@@ -527,8 +540,16 @@ impl Soc {
         }
     }
 
+    /// Virtual time in nanoseconds since reset: absorbed plus still-deferred.
+    /// Exact whether or not the peripherals have been settled.
+    #[inline]
+    pub fn time_ns(&self) -> u64 {
+        self.settled_ns + self.pend_ns
+    }
+
     fn settle_slow(&mut self) {
         let ns = core::mem::take(&mut self.pend_ns);
+        self.settled_ns += ns;
         let calls = core::mem::take(&mut self.pend_calls);
         self.ticktimer.tick(ns);
         self.timer0.tick(ns);

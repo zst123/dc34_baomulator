@@ -175,7 +175,7 @@ pub extern "C" fn emu_set_button(e: *mut Emulator, idx: u32, pressed: bool) {
         // propagation (DKPC -> AOFR -> IRQARRAY2) happens on the following
         // tick exactly as it would without deferred time
         e.mach.settle();
-        let now_ms = (e.mach.time_ns / 1_000_000) as u32;
+        let now_ms = (e.mach.time_ns() / 1_000_000) as u32;
         e.mach.soc.dkpc.key_event(node, pressed, now_ms);
         e.mach.soc.iox.set_button_matrix(row, col, pressed);
     }
@@ -219,67 +219,171 @@ pub extern "C" fn emu_get_pin(e: *mut Emulator, port: u32, bit: u32) -> bool {
 /// Run up to `max_insns` instructions, advancing virtual time by
 /// `ns_per_insn` nanoseconds each. Fast-forwards the clock while the CPU
 /// sleeps in WFI. Returns 1 if the CPU ended the slice asleep, else 0.
+///
+/// The body is monomorphized on the two loop-invariant switches that are off
+/// in every non-debug run: the per-instruction debug slots (`patches`,
+/// `lastpc`/`lastcall`) and the breakpoint. Left as runtime tests they cost a
+/// reload of `e.cpu.pc` plus a pair of compares on every instruction, which is
+/// measurable next to a `step` that is only ~950 bytes of code. As `const`
+/// generics they vanish from the hot monomorphization entirely - the same
+/// treatment the pc ring got in `Cpu::step` (commit 97e8e8b).
 #[no_mangle]
 pub extern "C" fn emu_run(e: *mut Emulator, max_insns: u32, ns_per_insn: u32) -> u32 {
     let e = unsafe { &mut *e };
-    let mut asleep = 0;
-    let mut mip = 0;
-    let brk = e.break_pc;
-    for i in 0..max_insns {
-        if brk != 0 && e.cpu.pc == brk {
-            return 2; // breakpoint hit
-        }
-        // patch points (boot-hardening bypasses, see patches in Emulator::new)
-        for &(from, to, _) in &e.patches {
-            if e.cpu.pc == from {
-                e.cpu.pc = to;
-            }
-        }
-        // recompute device interrupt lines periodically (not per-instruction)
-        if i & 63 == 0 {
-            mip = e.mip_ext();
-        }
-        let mut slot = usize::MAX;
-        if e.lastpc.is_some() {
-            e.insn_ctr += 1;
-            if e.cpu.prv == 0 {
-                let asid = ((e.cpu.csr[cpu::CSR_SATP] >> 22) & 0x1ff) as usize;
-                let sp = e.cpu.x[2];
-                slot = asid * 64 + ((sp >> 12) & 63) as usize;
-                let (pc, ctr) = (e.cpu.pc, e.insn_ctr);
-                e.lastpc.as_mut().unwrap()[slot] = (pc, sp, ctr);
-            }
-        }
-        let was_wfi = e.cpu.wfi;
-        e.cpu.step(&mut e.mach, mip);
-        if slot != usize::MAX && e.cpu.prv != 0 && e.cpu.csr[cpu::CSR_SCAUSE] == 8 {
-            // U-mode ecall just trapped: a0..a7 are the Xous syscall args
-            let mut args = [0u32; 8];
-            args.copy_from_slice(&e.cpu.x[10..18]);
-            if let Some(t) = e.lastcall.as_mut() {
-                t[slot] = args;
-            }
-        }
-        if was_wfi && e.cpu.wfi {
-            // stayed asleep: fast-forward virtual time
-            e.mach.tick(ns_per_insn as u64 * 2048);
-            asleep = 1;
-        } else {
-            e.mach.tick(ns_per_insn as u64);
-            asleep = 0;
-        }
+    let dbg = !e.patches.is_empty() || e.lastpc.is_some();
+    let r = match (dbg, e.break_pc != 0) {
+        (false, false) => run_slice::<false, false>(e, max_insns, ns_per_insn),
+        (false, true) => run_slice::<false, true>(e, max_insns, ns_per_insn),
+        (true, false) => run_slice::<true, false>(e, max_insns, ns_per_insn),
+        (true, true) => run_slice::<true, true>(e, max_insns, ns_per_insn),
+    };
+    if r == 2 {
+        // breakpoint: leave the machine exactly where the old code did (no
+        // slice-boundary settle, no host sync)
+        return 2;
     }
     // settle at the slice boundary so any host inspection of device state
     // between `emu_run` calls sees a fully advanced machine
     e.mach.settle();
     e.dump_kick1();
     e.sync_host();
+    r
+}
+
+/// How often the device interrupt lines are recomputed, in instructions. The
+/// block structure below reproduces the old flat `i & 63 == 0` test exactly:
+/// blocks start at instruction 0 of each slice and run `MIP_BLOCK` long, so
+/// `mip_ext` fires on precisely the same instructions as before.
+///
+/// **This interval is emulated-behaviour-visible** - it decides when a device
+/// interrupt can first be taken. Do not tune it for speed.
+const MIP_BLOCK: u32 = 64;
+
+/// Run one `emu_run` slice of at most `max_insns` instructions.
+///
+/// Shaped as an outer loop over `MIP_BLOCK`-instruction blocks around a tight
+/// inner loop, rather than one flat loop carrying an `i & 63` test on every
+/// instruction. The per-instruction ordering is identical to the flat version -
+/// breakpoint test, patches, then (only on a block boundary) the `mip_ext`
+/// refresh, then the instruction - which is why the block's first instruction
+/// is peeled out above the inner loop: its two tests belong *before* the
+/// refresh, and the inner loop runs them for the following instructions.
+fn run_slice<const DBG: bool, const BRK: bool>(
+    e: &mut Emulator,
+    max_insns: u32,
+    ns_per_insn: u32,
+) -> u32 {
+    let mut asleep = 0;
+    let brk = e.break_pc;
+    let ns = ns_per_insn as u64;
+    // A patch can chain (pc == from -> to, where `to` is itself another
+    // `from`), which the flat loop resolved one instruction at a time; skipping
+    // instructions would skip those steps. Nothing else in the WFI batch below
+    // depends on per-instruction work, so only patches inhibit it.
+    let batch_wfi = !DBG || e.patches.is_empty();
+    let mut i = 0u32;
+    while i < max_insns {
+        // ---- block boundary: `i` is a multiple of MIP_BLOCK ----
+        if BRK && e.cpu.pc == brk {
+            return 2; // breakpoint hit
+        }
+        if DBG {
+            // patch points (boot-hardening bypasses, see `Emulator::patches`)
+            for &(from, to, _) in &e.patches {
+                if e.cpu.pc == from {
+                    e.cpu.pc = to;
+                }
+            }
+        }
+        let mip = e.mip_ext();
+        let end = i.saturating_add(MIP_BLOCK).min(max_insns);
+        loop {
+            let mut slot = usize::MAX;
+            if DBG {
+                if e.lastpc.is_some() {
+                    e.insn_ctr += 1;
+                    if e.cpu.prv == 0 {
+                        let asid = ((e.cpu.csr[cpu::CSR_SATP] >> 22) & 0x1ff) as usize;
+                        let sp = e.cpu.x[2];
+                        slot = asid * 64 + ((sp >> 12) & 63) as usize;
+                        let (pc, ctr) = (e.cpu.pc, e.insn_ctr);
+                        e.lastpc.as_mut().unwrap()[slot] = (pc, sp, ctr);
+                    }
+                }
+            }
+            let was_wfi = e.cpu.wfi;
+            e.cpu.step(&mut e.mach, mip);
+            if DBG && slot != usize::MAX && e.cpu.prv != 0 && e.cpu.csr[cpu::CSR_SCAUSE] == 8 {
+                // U-mode ecall just trapped: a0..a7 are the Xous syscall args
+                let mut args = [0u32; 8];
+                args.copy_from_slice(&e.cpu.x[10..18]);
+                if let Some(t) = e.lastcall.as_mut() {
+                    t[slot] = args;
+                }
+            }
+            if was_wfi && e.cpu.wfi {
+                // Stayed asleep. Fast-forward virtual time - and, since the CPU
+                // is demonstrably parked, the rest of this block with it.
+                //
+                // Nothing the CPU can observe changes until `mip` is recomputed:
+                // the wake test is `(csr[MIP] | mip_ext) & csr[MIE]`, both CSRs
+                // can only be written by an instruction (and none retire while
+                // asleep), and `pc` is frozen - so the breakpoint and patch
+                // tests are frozen with it. Every remaining per-instruction
+                // effect is a counter: `instret`, and the deferred (ns,
+                // tick-call) pair the devices absorb in `settle`, which is
+                // replay-exact under batching. So the run to the end of the
+                // block collapses into closed form, leaving byte-identical
+                // device state.
+                //
+                // This sits inside the already-cold "still asleep" arm on
+                // purpose: the hot path pays nothing for it. (Idle is a rounding
+                // error in the `boot_test` workload - 0.07% of instructions -
+                // but a badge sitting on its idle UI is mostly WFI.)
+                let stop = if batch_wfi { end } else { i + 1 };
+                let n = (stop - i) as u64;
+                e.cpu.instret += n - 1; // `step` already counted instruction `i`
+                e.mach.tick_n(ns * 2048 * n, n);
+                if DBG && n > 1 {
+                    if e.lastpc.is_some() {
+                        e.insn_ctr += n - 1;
+                        if e.cpu.prv == 0 {
+                            let sp = e.cpu.x[2];
+                            let (pc, ctr) = (e.cpu.pc, e.insn_ctr);
+                            // every skipped iteration rewrote this same slot;
+                            // only the last write survives
+                            e.lastpc.as_mut().unwrap()[slot] = (pc, sp, ctr);
+                        }
+                    }
+                }
+                asleep = 1;
+                i = stop;
+                break;
+            }
+            e.mach.tick(ns);
+            asleep = 0;
+            i += 1;
+            if i >= end {
+                break;
+            }
+            if BRK && e.cpu.pc == brk {
+                return 2; // breakpoint hit
+            }
+            if DBG {
+                for &(from, to, _) in &e.patches {
+                    if e.cpu.pc == from {
+                        e.cpu.pc = to;
+                    }
+                }
+            }
+        }
+    }
     asleep
 }
 
 #[no_mangle]
 pub extern "C" fn emu_time_ns(e: *mut Emulator) -> u64 {
-    unsafe { &mut *e }.mach.time_ns
+    unsafe { &mut *e }.mach.time_ns()
 }
 
 // ---------- debug / inspection ----------

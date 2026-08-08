@@ -1478,3 +1478,116 @@ absolute**, and always interleave.
   (hoists interrupt checks to block boundaries — *will* change IRQ timing and
   break the golden, so it belongs behind an opt-in `--fast` mode with today's
   exact mode kept as the regression oracle).
+
+
+## 2026-08-08 — PERF: the run loop (agent-LOOP)
+
+**Landed 1.05x on `boot_test`, golden-identical.** More useful than the number:
+this pass measured the *whole lane's* ceiling and found where it is and is not.
+
+### Measurement method had to be rebuilt first
+
+`tools/bench.sh`'s interleaved-sequential min was **not sufficient this session**
+and produced two confidently wrong answers before that was noticed:
+
+1. A stray `boot_test` left running by a killed benchmark kept rewriting the
+   shared `out-base.log`, so the harness compared a *partially written* base
+   log against each candidate and reported `DIVERGED` for changes that are in
+   fact byte-identical. **If a variant "diverges", check for orphaned runs
+   before believing it.** (`pgrep -af boot_test`.)
+2. The VM host's effective speed drifts by **more than 2x within a single rep**
+   — same binary, 5.27 s → 12.99 s user CPU minutes apart. Sequential
+   interleaving then rewards whichever variant happened to occupy the fast
+   window, and taking the min across reps just picks the luckiest window. A
+   4-way run ordered base,v3,ctxtrk,ceiling produced monotonically increasing
+   times *by position* in one rep and monotonically decreasing in the next.
+
+**What works here: run the two variants CONCURRENTLY and compare user CPU.**
+On a 4-core box both land in the same frequency/steal/cache regime, so the
+ratio is stable even though neither absolute is. Same-pair ratios reproduced to
+±0.03 across reps where sequential runs disagreed by 30%. Wall clock is useless
+under load (13 s user vs 22 s wall); `%U` is the metric.
+
+### The lane's ceiling: 1.19x, and it is NOT where the brief assumed
+
+A throwaway build stubbed out *everything* this lane owns at once — patch scan,
+debug slots, breakpoint test, per-instruction tick, `mip_ext` at 1/16 the rate.
+Paired against base, 6 reps: **1.166, 1.204, 1.220, 1.293, 1.165, 1.172**. So
+the run loop is worth ~16% of runtime, not the "harness is no longer material,
+5-10%" estimate from the microbenchmark. Then, isolating each piece the same
+way:
+
+| stubbed out | paired ratio | verdict |
+|---|---|---|
+| everything in the lane | 1.19 | ceiling |
+| `mip_ext` cadence 64 → 1024 | **1.017** | not worth pursuing |
+| per-instruction `tick()` | **~1.00** | free already |
+| patch scan + debug slots + breakpoint + `i & 63` | ~1.05 | **landed** |
+
+**`mip_ext` (item 3) is dead.** Making it event-driven — a dirty flag raised
+when a device moves an interrupt line — could recover **at most 1.7%**, for a
+change that touches how interrupts are timed. Not worth the risk. The intuition
+that 47M `settle()` + 20-irqarray scans must be expensive is simply wrong: it
+is 1/64 of instructions and each one is cheap.
+
+**The per-instruction `tick()` is already free** once the clock is in one cache
+line (below). Batching it per block measured 1.035/1.002/0.998/0.995/0.974 —
+noise. It also cannot be made exact: `settle()` runs inside MMIO accesses, so
+deferring the tick past an instruction makes device time visibly lag.
+
+### What landed
+
+- **`emu_run` monomorphized on `(debug-slots, breakpoint)`** via `const`
+  generics, 4 variants. Both switches are loop-invariant but were runtime tests
+  costing a reload of `e.cpu.pc` and a pair of compares on *every* instruction.
+  `e.patches` is empty in every non-debug run (nothing ever pushes to it) and
+  `lastpc` is only armed by `biostuck`.
+- **Block-structured loop.** Outer loop over 64-instruction blocks around a
+  tight inner loop, replacing the flat loop's `i & 63 == 0` test. Ordering is
+  preserved exactly — breakpoint, patches, then (only on a boundary) `mip_ext`,
+  then the instruction — which is why the block's first instruction is peeled
+  above the inner loop.
+- **Virtual clock moved from `Machine` into `Soc`**, adjacent to
+  `pend_ns`/`pend_calls`, exposed as `Machine::time_ns()` = settled +
+  deferred. `tick` ran three read-modify-writes across two structs on every
+  instruction; now two, on one cache line. This is what made the tick free.
+- **WFI idle collapses to closed form.** While parked, nothing observable
+  changes until `mip` is recomputed, so the rest of the block becomes
+  `instret += n` plus one batched `tick_n`. Placed *inside* the already-cold
+  "stayed asleep" arm, so the hot path pays nothing. Worth ~0 on `boot_test`
+  and kept anyway — see below.
+
+### Idle is 0.07% of this boot — confirmed independently
+
+No instrumentation needed: the golden log's own footer gives it. 3e9
+instructions at 10 ns, final `t=72731ms`, WFI fast-forward is 2048x, so
+`2047 * N_asleep = 4.2731e9` → **N_asleep ≈ 2.09M = 0.07%**. Matches
+agent-JIT's figure. The WFI work is therefore *not* a `boot_test` optimization;
+it is for a badge sitting on its idle UI, where WFI is most of the workload.
+
+### Tried and rejected
+
+- **Gating the `mach.cur_pc`/`mach.satp` stores** behind a runtime flag
+  (`ctx_track`, following the `pc_ring` pattern), with
+  `emu_watch_set`/`emu_watch_set_range`/`emu_bio_trace` arming it implicitly
+  and `oledbg` explicitly. Fully implemented and measured: **no gain**
+  (4 interleaved reps, paired deltas -0.61/+0.19/+0.21/+0.07 s; paired
+  concurrent runs agreed). Reverted — it costs API surface and silently
+  degrades the watchpoint/BIO/OLED caller logs for nothing. The two stores land
+  in a line the loop already touches; they are not the cache-line problem they
+  look like. **The `Machine`-side per-instruction cost that did matter was the
+  clock, not the debug context.**
+- Anything that changes *when* `mip_ext` runs. `MIP_BLOCK` is now a named
+  constant with a comment saying so: it decides when a device interrupt can
+  first be taken, and is emulated-behaviour-visible.
+
+### Still open in this lane
+
+~1.13x remains between the landed loop and the stubbed ceiling, and it is not
+the mip cadence or the tick. It is the residue of the loop body around a `step`
+that is only ~950 bytes of code and is *not* inlined in either build (checked
+with `nm`): the `was_wfi` load plus the `e.cpu.wfi` reload after the opaque
+call, and the block bookkeeping. Recovering it likely means changing `step`'s
+signature to report "stayed asleep" instead of having the caller infer it from
+two loads — which is CPU-core surface, so it needs coordinating rather than
+doing unilaterally.
