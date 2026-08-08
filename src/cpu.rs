@@ -119,6 +119,9 @@ const NO_REGION: u32 = u32::MAX;
 
 const TLB_SIZE: usize = 64;
 
+/// `Cpu::fc_tag` value meaning "no cached fetch page".
+const FC_EMPTY: u64 = u64::MAX;
+
 /// Entries in the translation-off page cache (see `translate`). Direct-mapped
 /// on the physical page number; agent-DATA measured 99.2% hits at 16 entries
 /// against 81.4% at one, over the full 3e9 boot.
@@ -199,10 +202,11 @@ pub struct Cpu {
     /// match, and only for pages that live wholly inside a plain memory
     /// region, so a hit skips both the page walk and the physical routing.
     /// Cleared by `flush_tlb` (satp write / SFENCE.VMA) like the TLB.
-    fc_valid: bool,
-    fc_vpn: u32,
-    fc_satp: u32,
-    fc_prv: u8,
+    /// `fc_tag` packs the whole validity condition — satp, page number and
+    /// privilege — into one u64 (see `fc_tag_for`), so the check is a single
+    /// load and compare instead of four and invalidation is a single store of
+    /// `FC_EMPTY`. It cannot collide with a real tag, whose bits 54.. are 0.
+    fc_tag: u64,
     fc_region: u32,
     fc_off: u32,
     /// physical base address of the cached fetch page (block-cache key input)
@@ -248,10 +252,7 @@ impl Cpu {
             bare_roff: [0; BARE_SIZE],
             tlb_i: [TlbEntry::default(); TLB_SIZE],
             tlb_d: [TlbEntry::default(); TLB_SIZE],
-            fc_valid: false,
-            fc_vpn: 0,
-            fc_satp: 0,
-            fc_prv: 0,
+            fc_tag: FC_EMPTY,
             fc_region: 0,
             fc_off: 0,
             fc_ppn: 0,
@@ -279,7 +280,7 @@ impl Cpu {
         for e in self.tlb_d.iter_mut() {
             e.valid = false;
         }
-        self.fc_valid = false;
+        self.fc_tag = FC_EMPTY;
         // Not strictly required — `bare_*` is keyed on a *physical* page and
         // the memory map never changes after `Machine::new` — but clearing it
         // here means no cached host page can outlive the `Machine` it came from
@@ -595,13 +596,16 @@ impl Cpu {
     }
 
     // ---- memory helpers ----
+    /// The fetch page cache's whole validity condition as one comparable word:
+    /// satp in bits 63..32, page number in 31..2, privilege in 1..0.
+    #[inline(always)]
+    fn fc_tag_for(&self, vaddr: u32) -> u64 {
+        ((self.csr[CSR_SATP] as u64) << 32) | ((vaddr >> 12) as u64) << 2 | self.prv as u64
+    }
+
     #[inline]
     fn fetch16(&mut self, mach: &mut Machine, vaddr: u32) -> Result<u16, Trap> {
-        if self.fc_valid
-            && self.fc_vpn == vaddr >> 12
-            && self.fc_satp == self.csr[CSR_SATP]
-            && self.fc_prv == self.prv
-        {
+        if self.fc_tag == self.fc_tag_for(vaddr) {
             let o = (self.fc_off + (vaddr & 0xffe)) as usize;
             let d = mach.region_bytes(self.fc_region);
             return Ok(u16::from_le_bytes([d[o], d[o + 1]]));
@@ -613,10 +617,7 @@ impl Cpu {
         let pa = self.translate(mach, vaddr, 0)?;
         let (region, roff) = (self.xl_region, self.xl_roff);
         if region != NO_REGION {
-            self.fc_valid = true;
-            self.fc_vpn = vaddr >> 12;
-            self.fc_satp = self.csr[CSR_SATP];
-            self.fc_prv = self.prv;
+            self.fc_tag = self.fc_tag_for(vaddr);
             self.fc_region = region;
             self.fc_off = roff;
             self.fc_ppn = pa & !0xfff;
@@ -624,7 +625,7 @@ impl Cpu {
             let d = mach.region_bytes(region);
             return Ok(u16::from_le_bytes([d[o], d[o + 1]]));
         }
-        self.fc_valid = false;
+        self.fc_tag = FC_EMPTY;
         Ok(mach.read16_phys(pa))
     }
 
@@ -699,25 +700,17 @@ impl Cpu {
     #[inline]
     fn fetch_page(&mut self, mach: &mut Machine) -> Result<Option<(u32, u32, u32)>, Trap> {
         let pc = self.pc;
-        let vpn = pc >> 12;
-        if self.fc_valid
-            && self.fc_vpn == vpn
-            && self.fc_satp == self.csr[CSR_SATP]
-            && self.fc_prv == self.prv
-        {
+        if self.fc_tag == self.fc_tag_for(pc) {
             return Ok(Some((self.fc_region, self.fc_off, self.fc_ppn)));
         }
         let pa = self.translate(mach, pc, 0)?;
         let region = self.xl_region;
         if region == NO_REGION {
-            self.fc_valid = false;
+            self.fc_tag = FC_EMPTY;
             return Ok(None);
         }
         let roff = self.xl_roff;
-        self.fc_valid = true;
-        self.fc_vpn = vpn;
-        self.fc_satp = self.csr[CSR_SATP];
-        self.fc_prv = self.prv;
+        self.fc_tag = self.fc_tag_for(pc);
         self.fc_region = region;
         self.fc_off = roff;
         self.fc_ppn = pa & !0xfff;
