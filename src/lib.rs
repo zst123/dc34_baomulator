@@ -318,136 +318,14 @@ pub extern "C" fn emu_run(e: *mut Emulator, max_insns: u32, ns_per_insn: u32) ->
     asleep
 }
 
-/// How often the device interrupt lines are recomputed, in instructions. The
-/// block structure below reproduces the old flat `i & 63 == 0` test exactly:
-/// blocks start at instruction 0 of each slice and run `MIP_BLOCK` long, so
-/// `mip_ext` fires on precisely the same instructions as before.
-///
-/// **This interval is emulated-behaviour-visible** - it decides when a device
-/// interrupt can first be taken. Do not tune it for speed.
-const MIP_BLOCK: u32 = 64;
+// NOTE: the const-generic `run_slice` helper and its `MIP_BLOCK` constant used
+// to live here. They were agent-LOOP's monomorphized per-instruction loop, and
+// the decoded-block engine superseded them: `emu_run` above now carries its own
+// debug loop inline for the breakpoint/patch/last-pc cases and drives
+// `Cpu::run_slice` otherwise. Removed as dead code after confirming both debug
+// paths still work (ringdump reads a populated pc ring; bp hits breakpoints).
+// The sampling cadence now lives in `Emulator::irq_sample_every`.
 
-/// Run one `emu_run` slice of at most `max_insns` instructions.
-///
-/// Shaped as an outer loop over `MIP_BLOCK`-instruction blocks around a tight
-/// inner loop, rather than one flat loop carrying an `i & 63` test on every
-/// instruction. The per-instruction ordering is identical to the flat version -
-/// breakpoint test, patches, then (only on a block boundary) the `mip_ext`
-/// refresh, then the instruction - which is why the block's first instruction
-/// is peeled out above the inner loop: its two tests belong *before* the
-/// refresh, and the inner loop runs them for the following instructions.
-fn run_slice<const DBG: bool, const BRK: bool>(
-    e: &mut Emulator,
-    max_insns: u32,
-    ns_per_insn: u32,
-) -> u32 {
-    let mut asleep = 0;
-    let brk = e.break_pc;
-    let ns = ns_per_insn as u64;
-    // A patch can chain (pc == from -> to, where `to` is itself another
-    // `from`), which the flat loop resolved one instruction at a time; skipping
-    // instructions would skip those steps. Nothing else in the WFI batch below
-    // depends on per-instruction work, so only patches inhibit it.
-    let batch_wfi = !DBG || e.patches.is_empty();
-    let mut i = 0u32;
-    while i < max_insns {
-        // ---- block boundary: `i` is a multiple of MIP_BLOCK ----
-        if BRK && e.cpu.pc == brk {
-            return 2; // breakpoint hit
-        }
-        if DBG {
-            // patch points (boot-hardening bypasses, see `Emulator::patches`)
-            for &(from, to, _) in &e.patches {
-                if e.cpu.pc == from {
-                    e.cpu.pc = to;
-                }
-            }
-        }
-        let mip = e.mip_ext();
-        let end = i.saturating_add(MIP_BLOCK).min(max_insns);
-        loop {
-            let mut slot = usize::MAX;
-            if DBG {
-                if e.lastpc.is_some() {
-                    e.insn_ctr += 1;
-                    if e.cpu.prv == 0 {
-                        let asid = ((e.cpu.csr[cpu::CSR_SATP] >> 22) & 0x1ff) as usize;
-                        let sp = e.cpu.x[2];
-                        slot = asid * 64 + ((sp >> 12) & 63) as usize;
-                        let (pc, ctr) = (e.cpu.pc, e.insn_ctr);
-                        e.lastpc.as_mut().unwrap()[slot] = (pc, sp, ctr);
-                    }
-                }
-            }
-            let was_wfi = e.cpu.wfi;
-            e.cpu.step(&mut e.mach, mip);
-            if DBG && slot != usize::MAX && e.cpu.prv != 0 && e.cpu.csr[cpu::CSR_SCAUSE] == 8 {
-                // U-mode ecall just trapped: a0..a7 are the Xous syscall args
-                let mut args = [0u32; 8];
-                args.copy_from_slice(&e.cpu.x[10..18]);
-                if let Some(t) = e.lastcall.as_mut() {
-                    t[slot] = args;
-                }
-            }
-            if was_wfi && e.cpu.wfi {
-                // Stayed asleep. Fast-forward virtual time - and, since the CPU
-                // is demonstrably parked, the rest of this block with it.
-                //
-                // Nothing the CPU can observe changes until `mip` is recomputed:
-                // the wake test is `(csr[MIP] | mip_ext) & csr[MIE]`, both CSRs
-                // can only be written by an instruction (and none retire while
-                // asleep), and `pc` is frozen - so the breakpoint and patch
-                // tests are frozen with it. Every remaining per-instruction
-                // effect is a counter: `instret`, and the deferred (ns,
-                // tick-call) pair the devices absorb in `settle`, which is
-                // replay-exact under batching. So the run to the end of the
-                // block collapses into closed form, leaving byte-identical
-                // device state.
-                //
-                // This sits inside the already-cold "still asleep" arm on
-                // purpose: the hot path pays nothing for it. (Idle is a rounding
-                // error in the `boot_test` workload - 0.07% of instructions -
-                // but a badge sitting on its idle UI is mostly WFI.)
-                let stop = if batch_wfi { end } else { i + 1 };
-                let n = (stop - i) as u64;
-                e.cpu.instret += n - 1; // `step` already counted instruction `i`
-                e.mach.tick_n(ns * 2048 * n, n);
-                if DBG && n > 1 {
-                    if e.lastpc.is_some() {
-                        e.insn_ctr += n - 1;
-                        if e.cpu.prv == 0 {
-                            let sp = e.cpu.x[2];
-                            let (pc, ctr) = (e.cpu.pc, e.insn_ctr);
-                            // every skipped iteration rewrote this same slot;
-                            // only the last write survives
-                            e.lastpc.as_mut().unwrap()[slot] = (pc, sp, ctr);
-                        }
-                    }
-                }
-                asleep = 1;
-                i = stop;
-                break;
-            }
-            e.mach.tick(ns);
-            asleep = 0;
-            i += 1;
-            if i >= end {
-                break;
-            }
-            if BRK && e.cpu.pc == brk {
-                return 2; // breakpoint hit
-            }
-            if DBG {
-                for &(from, to, _) in &e.patches {
-                    if e.cpu.pc == from {
-                        e.cpu.pc = to;
-                    }
-                }
-            }
-        }
-    }
-    asleep
-}
 
 /// **Tier B, opt-in, OFF by default.** Widen the device-interrupt sampling
 /// window from 64 instructions to 4096. This is the one knob that is *not*
