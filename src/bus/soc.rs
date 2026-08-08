@@ -58,6 +58,14 @@ pub struct Soc {
     settled_ns: u64,
     pend_ns: u64,
     pend_calls: u64,
+    /// Inclusive physical address range written by UDMA since the bus last
+    /// looked (`dma_lo > dma_hi` = nothing). Peripherals write straight into
+    /// the memory regions, bypassing `write*_phys`, so the CPU's decoded-block
+    /// cache would miss those writes; `Machine` drains this after every SoC
+    /// write and invalidates the pages it covers. This is the "self-modifying
+    /// by DMA" case the swapper's page decryption creates.
+    pub dma_lo: u32,
+    pub dma_hi: u32,
 }
 
 pub const ONEWAY_BASE: u32 = 0x603d_a000;
@@ -165,6 +173,19 @@ impl Soc {
             settled_ns: 0,
             pend_ns: 0,
             pend_calls: 0,
+            dma_lo: u32::MAX,
+            dma_hi: 0,
+        }
+    }
+
+    /// Record that UDMA wrote `addr` (see `dma_lo`/`dma_hi`).
+    #[inline]
+    fn dma_note(&mut self, addr: u32) {
+        if addr < self.dma_lo {
+            self.dma_lo = addr;
+        }
+        if addr > self.dma_hi {
+            self.dma_hi = addr;
         }
     }
 
@@ -441,7 +462,9 @@ impl Soc {
             let n = self.adc.rx_size as usize;
             for i in 0..n.min(4) {
                 let sample: u16 = 0x0c80; // ~3.9V battery
-                mem_w8(mem, self.adc.rx_saddr.wrapping_add(i as u32), (sample >> (8 * (i % 2))) as u8);
+                let a = self.adc.rx_saddr.wrapping_add(i as u32);
+                self.dma_note(a);
+                mem_w8(mem, a, (sample >> (8 * (i % 2))) as u8);
             }
             self.adc.rx_cfg &= !0x10;
             self.adc.rx_saddr = 0;
@@ -511,8 +534,11 @@ impl Soc {
         self.pend_calls += 1;
     }
 
-    /// `tick` applied `calls` times, totalling `ns` nanoseconds — the deferred
-    /// state is just this (sum, count) pair, so batching is exact.
+    /// `tick` applied `calls` times, totalling `ns` nanoseconds. The deferred
+    /// state is just this (sum, count) pair, so folding is exact — identical to
+    /// `calls` separate `tick(ns/calls)` calls as long as nothing observes
+    /// device state in between, which the CPU guarantees by flushing before
+    /// every op that can reach the bus.
     #[inline]
     pub fn tick_n(&mut self, ns: u64, calls: u64) {
         self.pend_ns += ns;
@@ -644,7 +670,9 @@ impl Soc {
             // duplex transfers capture RX data on the same clocks
             let r = self.spim_xfer(ch, b, !rx_armed);
             if rx_armed && i < self.spim[ch].rx_size as usize {
-                mem_w8(mem, rx_addr.wrapping_add(i as u32), r);
+                let a = rx_addr.wrapping_add(i as u32);
+                self.dma_note(a);
+                mem_w8(mem, a, r);
             }
         }
         self.spim[ch].tx_cfg &= !0x10;
@@ -663,7 +691,9 @@ impl Soc {
         let size = self.spim[ch].rx_size as usize;
         for i in 0..size {
             let r = self.spim_xfer(ch, 0xff, false);
-            mem_w8(mem, addr.wrapping_add(i as u32), r);
+            let a = addr.wrapping_add(i as u32);
+            self.dma_note(a);
+            mem_w8(mem, a, r);
         }
         self.spim[ch].rx_cfg &= !0x10;
         self.spim[ch].rx_saddr = 0;
@@ -812,7 +842,9 @@ impl Soc {
             let n = size.min(self.uarts[ch].rx_queue.len());
             for i in 0..n {
                 let b = self.uarts[ch].rx_queue.remove(0);
-                mem_w8(mem, addr.wrapping_add(i as u32), b);
+                let a = addr.wrapping_add(i as u32);
+                self.dma_note(a);
+                mem_w8(mem, a, b);
             }
             self.uarts[ch].rx_cfg &= !0x10;
             self.uarts[ch].rx_saddr = 0;

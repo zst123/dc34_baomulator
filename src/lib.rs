@@ -3,6 +3,7 @@
 
 pub mod bus;
 pub mod cpu;
+pub mod dec;
 
 use bus::devices::sh1107;
 use bus::Machine;
@@ -44,6 +45,12 @@ pub struct Emulator {
     pub lastcall: Option<Box<[[u32; 8]]>>,
     /// global instruction counter, only maintained while `lastpc` is on
     pub insn_ctr: u64,
+    /// Tier B: how many instructions may run between device-interrupt-line
+    /// samples. 64 is the historical (and default) cadence and is what the
+    /// golden console output was recorded with; raising it changes *when* an
+    /// IRQ is taken and therefore the emulated timeline. Opt in with
+    /// `emu_set_fast`.
+    irq_sample_every: u32,
     kick1_dumped: bool,
 }
 
@@ -62,6 +69,7 @@ impl Emulator {
             lastpc: None,
             lastcall: None,
             insn_ctr: 0,
+            irq_sample_every: 64,
         });
         // OWC slot 81 (BoardType = 2/Oem) is initialized in the Soc's owc
         // shadow array — no RRAM preload needed.
@@ -230,24 +238,79 @@ pub extern "C" fn emu_get_pin(e: *mut Emulator, port: u32, bit: u32) -> bool {
 #[no_mangle]
 pub extern "C" fn emu_run(e: *mut Emulator, max_insns: u32, ns_per_insn: u32) -> u32 {
     let e = unsafe { &mut *e };
-    let dbg = !e.patches.is_empty() || e.lastpc.is_some();
-    let r = match (dbg, e.break_pc != 0) {
-        (false, false) => run_slice::<false, false>(e, max_insns, ns_per_insn),
-        (false, true) => run_slice::<false, true>(e, max_insns, ns_per_insn),
-        (true, false) => run_slice::<true, false>(e, max_insns, ns_per_insn),
-        (true, true) => run_slice::<true, true>(e, max_insns, ns_per_insn),
-    };
-    if r == 2 {
-        // breakpoint: leave the machine exactly where the old code did (no
-        // slice-boundary settle, no host sync)
-        return 2;
+    let mut asleep = 0;
+    let mut mip = 0;
+    let brk = e.break_pc;
+    // Fast path: no breakpoint, no pc patches and no last-pc tracing, so the
+    // whole per-instruction preamble collapses and the CPU can run decoded
+    // blocks. Instruction-for-instruction identical to the loop below (see
+    // `Cpu::run_slice`); the debug loop stays as the reference.
+    if brk == 0 && e.patches.is_empty() && e.lastpc.is_none() {
+        let step = e.irq_sample_every;
+        let ns = ns_per_insn as u64;
+        let mut i = 0u32;
+        while i < max_insns {
+            let budget = step.min(max_insns - i);
+            let mip = e.mip_ext();
+            let (n, a) = e.cpu.run_slice(&mut e.mach, mip, budget, ns);
+            i += n;
+            asleep = a;
+        }
+        e.mach.settle();
+        e.dump_kick1();
+        e.sync_host();
+        return asleep;
+    }
+    for i in 0..max_insns {
+        if brk != 0 && e.cpu.pc == brk {
+            return 2; // breakpoint hit
+        }
+        // patch points (boot-hardening bypasses, see patches in Emulator::new)
+        for &(from, to, _) in &e.patches {
+            if e.cpu.pc == from {
+                e.cpu.pc = to;
+            }
+        }
+        // recompute device interrupt lines periodically (not per-instruction)
+        if i & 63 == 0 {
+            mip = e.mip_ext();
+        }
+        let mut slot = usize::MAX;
+        if e.lastpc.is_some() {
+            e.insn_ctr += 1;
+            if e.cpu.prv == 0 {
+                let asid = ((e.cpu.csr[cpu::CSR_SATP] >> 22) & 0x1ff) as usize;
+                let sp = e.cpu.x[2];
+                slot = asid * 64 + ((sp >> 12) & 63) as usize;
+                let (pc, ctr) = (e.cpu.pc, e.insn_ctr);
+                e.lastpc.as_mut().unwrap()[slot] = (pc, sp, ctr);
+            }
+        }
+        let was_wfi = e.cpu.wfi;
+        e.cpu.step(&mut e.mach, mip);
+        if slot != usize::MAX && e.cpu.prv != 0 && e.cpu.csr[cpu::CSR_SCAUSE] == 8 {
+            // U-mode ecall just trapped: a0..a7 are the Xous syscall args
+            let mut args = [0u32; 8];
+            args.copy_from_slice(&e.cpu.x[10..18]);
+            if let Some(t) = e.lastcall.as_mut() {
+                t[slot] = args;
+            }
+        }
+        if was_wfi && e.cpu.wfi {
+            // stayed asleep: fast-forward virtual time
+            e.mach.tick(ns_per_insn as u64 * 2048);
+            asleep = 1;
+        } else {
+            e.mach.tick(ns_per_insn as u64);
+            asleep = 0;
+        }
     }
     // settle at the slice boundary so any host inspection of device state
     // between `emu_run` calls sees a fully advanced machine
     e.mach.settle();
     e.dump_kick1();
     e.sync_host();
-    r
+    asleep
 }
 
 /// How often the device interrupt lines are recomputed, in instructions. The
@@ -380,6 +443,29 @@ fn run_slice<const DBG: bool, const BRK: bool>(
     }
     asleep
 }
+
+/// **Tier B, opt-in, OFF by default.** Widen the device-interrupt sampling
+/// window from 64 instructions to 4096. This is the one knob that is *not*
+/// semantically transparent: an IRQ raised by a peripheral is noticed later, so
+/// the emulated timeline shifts and the golden console output changes. Only for
+/// throughput-only uses (fast-forwarding to a state, headless soak runs); the
+/// default 64 stays the regression oracle.
+#[no_mangle]
+pub extern "C" fn emu_set_fast(e: *mut Emulator, on: bool) {
+    unsafe { &mut *e }.irq_sample_every = if on { 4096 } else { 64 };
+}
+
+/// Debug/perf instrumentation: how many times decoded code had to be thrown
+/// away (fence.i, dcache flush, a write or DMA landing on a code page).
+#[no_mangle]
+pub extern "C" fn emu_code_inval(e: *mut Emulator) -> u64 {
+    unsafe { &*e }.mach.code_inval
+}
+
+#[no_mangle]
+pub extern "C" fn emu_stat_blocks(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_blocks }
+#[no_mangle]
+pub extern "C" fn emu_stat_builds(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_builds }
 
 #[no_mangle]
 pub extern "C" fn emu_time_ns(e: *mut Emulator) -> u64 {

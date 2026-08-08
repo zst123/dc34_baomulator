@@ -18,6 +18,14 @@ const RIDX_SHIFT: u32 = 16;
 const RIDX_LEN: usize = 1 << (32 - RIDX_SHIFT);
 const RIDX_NONE: u8 = 0xff;
 
+/// Size of the "this physical page holds decoded code" flag table. Physical
+/// page numbers are folded with `& CODE_PG_MASK`; 17 bits keeps every backing
+/// region distinct (RERAM 0x00000.., SRAM 0x01000.., IFRAM/AORAM 0x10000..) so
+/// ordinary data writes never alias a code page. A fold collision could only
+/// ever cause an *extra* invalidation, never a missed one.
+const CODE_PG_MASK: u32 = 0x1_ffff;
+const CODE_PG_LEN: usize = (CODE_PG_MASK as usize) + 1;
+
 pub struct Machine {
     pub regions: Vec<MemRegion>,
     /// addr>>16 → index into `regions` (RIDX_NONE = no region). Regions are
@@ -32,6 +40,18 @@ pub struct Machine {
     pub watch_lo: u32,
     pub watch_hi: u32,
     pub watch_log: Vec<(u32, u32)>, // (pc, value written)
+    /// Generation counter for the CPU's decoded-block cache. Every event that
+    /// can invalidate previously decoded code bumps it; the cache compares it
+    /// and drops everything, so invalidation is O(1) and can never be missed.
+    pub code_gen: u32,
+    /// `code_pg[(pa >> 12) & CODE_PG_MASK] != 0` ⇒ some decoded block lives on
+    /// that physical page. A write there clears the flag and bumps `code_gen`;
+    /// the flag is re-set when code on the page is decoded again. Because the
+    /// flag is only ever cleared together with a `code_gen` bump (which kills
+    /// every block), "block exists ⇒ page flagged" holds at all times.
+    code_pg: Box<[u8]>,
+    /// instrumentation: number of code-invalidation events
+    pub code_inval: u64,
 }
 
 impl Machine {
@@ -46,6 +66,9 @@ impl Machine {
             watch_lo: 0,
             watch_hi: 0,
             watch_log: Vec::new(),
+            code_gen: 1,
+            code_pg: vec![0u8; CODE_PG_LEN].into_boxed_slice(),
+            code_inval: 0,
         };
         // Baochip-1x memory regions (utralib/src/generated/bao1x.rs)
         mach.add_region(0x5000_0000, 0x20000, true); // IFRAM0 (128 KiB)
@@ -109,6 +132,52 @@ impl Machine {
         }
     }
 
+    /// Note that physical page `pa` now backs decoded instructions.
+    #[inline]
+    pub(crate) fn mark_code_page(&mut self, pa: u32) {
+        self.code_pg[((pa >> 12) & CODE_PG_MASK) as usize] = 1;
+    }
+
+    /// Invalidate every decoded block (fence.i, dcache flush, bulk image load,
+    /// decoded-op arena recycling).
+    #[inline]
+    pub fn invalidate_code(&mut self) {
+        self.code_gen = self.code_gen.wrapping_add(1);
+        self.code_inval += 1;
+    }
+
+    /// Drain the UDMA write range recorded by the SoC and invalidate any
+    /// decoded code on the pages it covers. Called after every SoC write,
+    /// which is the only thing that can start a transfer.
+    #[inline]
+    fn drain_dma_writes(&mut self) {
+        let (lo, hi) = (self.soc.dma_lo, self.soc.dma_hi);
+        if lo > hi {
+            return;
+        }
+        self.soc.dma_lo = u32::MAX;
+        self.soc.dma_hi = 0;
+        let mut p = lo & !0xfff;
+        loop {
+            self.note_write(p);
+            if p >= (hi & !0xfff) {
+                break;
+            }
+            p += 0x1000;
+        }
+    }
+
+    /// Called on every physical write. Only pages that actually hold decoded
+    /// code pay anything beyond one table probe.
+    #[inline]
+    fn note_write(&mut self, pa: u32) {
+        let i = ((pa >> 12) & CODE_PG_MASK) as usize;
+        if self.code_pg[i] != 0 {
+            self.code_pg[i] = 0;
+            self.invalidate_code();
+        }
+    }
+
     /// Raw byte access for the fetch/load fast paths (indices come from
     /// `page_slice`, so they are always in range).
     #[inline]
@@ -130,6 +199,7 @@ impl Machine {
         {
             return false;
         }
+        self.note_write(pa);
         let r = &mut self.regions[idx as usize];
         if r.writable {
             let o = off as usize;
@@ -145,6 +215,7 @@ impl Machine {
     /// Load raw bytes into a memory region at an absolute physical address.
     /// Falls through to the SoC (SPI flash image) for 0x7000_0000+ addresses.
     pub fn load_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
+        self.invalidate_code();
         for r in &mut self.regions {
             if addr >= r.base && (addr - r.base) as usize + bytes.len() <= r.data.len() {
                 let off = (addr - r.base) as usize;
@@ -157,10 +228,6 @@ impl Machine {
 
     fn region(&self, addr: u32) -> Option<&MemRegion> {
         self.region_of(addr).map(|i| &self.regions[i])
-    }
-
-    fn region_mut(&mut self, addr: u32) -> Option<&mut MemRegion> {
-        self.region_of(addr).map(|i| &mut self.regions[i])
     }
 
     #[inline]
@@ -207,7 +274,9 @@ impl Machine {
             self.soc.owc_write(addr & !3, val as u32);
             return;
         }
-        if let Some(r) = self.region_mut(addr) {
+        if let Some(i) = self.region_of(addr) {
+            self.note_write(addr);
+            let r = &mut self.regions[i];
             if r.writable {
                 r.data[(addr - r.base) as usize] = val;
             }
@@ -215,6 +284,7 @@ impl Machine {
         }
         let Machine { regions, soc, .. } = self;
         soc.write8(addr, val, regions);
+        self.drain_dma_writes();
     }
 
     pub fn write16_phys(&mut self, addr: u32, val: u16) {
@@ -222,7 +292,9 @@ impl Machine {
             self.soc.owc_write(addr & !3, val as u32);
             return;
         }
-        if let Some(r) = self.region_mut(addr) {
+        if let Some(i) = self.region_of(addr) {
+            self.note_write(addr);
+            let r = &mut self.regions[i];
             if r.writable {
                 let o = (addr - r.base) as usize;
                 r.data[o..o + 2].copy_from_slice(&val.to_le_bytes());
@@ -231,6 +303,7 @@ impl Machine {
         }
         let Machine { regions, soc, .. } = self;
         soc.write16(addr, val, regions);
+        self.drain_dma_writes();
     }
 
     pub fn write32_phys(&mut self, addr: u32, val: u32) {
@@ -256,7 +329,9 @@ impl Machine {
         {
             return;
         }
-        if let Some(r) = self.region_mut(addr) {
+        if let Some(i) = self.region_of(addr) {
+            self.note_write(addr);
+            let r = &mut self.regions[i];
             if r.writable {
                 let o = (addr - r.base) as usize;
                 r.data[o..o + 4].copy_from_slice(&val.to_le_bytes());
@@ -267,6 +342,7 @@ impl Machine {
         soc.cur_pc = self.cur_pc;
         soc.satp = self.satp;
         soc.write32(addr, val, regions);
+        self.drain_dma_writes();
     }
 
     /// Advance the virtual clock and all devices. The wall clock is exact per

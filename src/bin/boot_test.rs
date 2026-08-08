@@ -28,6 +28,11 @@ fn main() {
     if std::env::var("LOG_SCE").is_ok() {
         baomulator::emu_set_log_sce(e, true);
     }
+    // Tier B throughput mode (changes IRQ timing, so it changes the console
+    // output — never use it for the golden comparison).
+    if std::env::var("BAOFAST").is_ok() {
+        baomulator::emu_set_fast(e, true);
+    }
     let mut total = 0u64;
     let mut last_console = 0usize;
     let mut printed_kernel = false;
@@ -63,6 +68,14 @@ fn main() {
         print!("x{}={:#010x} ", i, baomulator::emu_dbg_reg(e, i));
     }
     println!();
+    if std::env::var("BAOSTATS").is_ok() {
+        println!(
+            "stats: blocks={} builds={} code_inval={}",
+            baomulator::emu_stat_blocks(e),
+            baomulator::emu_stat_builds(e),
+            baomulator::emu_code_inval(e)
+        );
+    }
     println!("wfi={} scause={:#x} sepc={:#x} stval={:#x} satp={:#x} sim={:#x}",
         baomulator::emu_dbg_wfi(e),
         baomulator::emu_dbg_csr(e, 0x142),

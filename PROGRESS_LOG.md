@@ -1591,3 +1591,125 @@ call, and the block bookkeeping. Recovering it likely means changing `step`'s
 signature to report "stayed asleep" instead of having the caller infer it from
 two loads — which is CPU-core surface, so it needs coordinating rather than
 doing unilaterally.
+## 2026-08-08 — DECODED-BLOCK ENGINE (agent-BLOCK)
+
+**Tier A (golden-exact, default): 1.47x on top of the previous perf pass**
+(8 alternating reps at 1e9, min user CPU: 18.29 s -> 12.44 s, i.e. 54.7 -> 80.4
+MIPS of *CPU work*). A 4-rep run at the full 3e9 gave 1.56x. `boot_test
+3000000000` stays byte-identical: md5 `1550bd17ceb9d6815fa4df7372c06ca8`.
+
+**Tier B (opt-in, `emu_set_fast` / `BAOFAST=1`): a further 1.85x** (6 reps at
+1e9, min user CPU 16.05 s -> 8.69 s). It widens the device-IRQ sampling window
+from 64 to 4096 instructions, which moves *when* IRQs are taken, so the console
+output changes and it is OFF by default.
+
+### The correction that mattered: the earlier basic-block plan was wrong
+
+The previous entry assumed block execution "*will* change IRQ timing and break
+the golden". **It does not have to.** Hoisting the interrupt check to block
+boundaries is *exact* provided the block ends at every instruction that can
+change the check's inputs:
+
+* `mip_ext` is fixed for the whole `run_slice` call (the caller re-samples it on
+  exactly the cadence it always did);
+* `mip`/`mie`/`mstatus`/`prv`/`satp` can only change through SYSTEM
+  instructions — CSR ops, ECALL/EBREAK, MRET/SRET, WFI, SFENCE — all of which
+  end their block;
+* a taken branch or any trap leaves the block through a `pc != expected` check,
+  which re-runs the evaluation.
+
+So the whole per-instruction interrupt evaluation disappears for ~12 out of
+every 13 instructions with the golden hash intact. Tier B was only needed for
+the one thing that genuinely *is* a timing change (the 64-instruction sampling
+cadence).
+
+### What landed
+
+- `src/dec.rs` — every RV32IMAC(+Zicsr+Zkn) encoding, 16- and 32-bit alike,
+  decodes into a flat 8-byte `Op` (kind, rd, rs1, rs2, imm). **RVC expands into
+  the same op set**, so `exec16`/`exec32` are gone and there is now a single ISA
+  implementation, exercised by both `step` and the block runner — and therefore
+  by the differential test.
+- Blocks are keyed by the **physical** address of their first instruction:
+  the same code reached through two mappings shares one decode, and one
+  physical-page check covers writes through any mapping. Branches deliberately
+  do **not** end a block, so a not-taken branch stays in the trace.
+- `Cpu::run_slice` walks a block with no per-instruction fetch, decode,
+  dispatch or interrupt re-evaluation. `emu_run` uses it whenever there is no
+  breakpoint, pc patch or last-pc tracing; the old per-instruction loop stays as
+  the debug reference.
+- **Measured on the real boot (`BAOSTATS=1`): 12.6 instructions per block
+  entry, a block build on 0.71% of entries, 1582 invalidations in 600M
+  instructions.** The cache is not thrashing.
+- Two follow-ons worth their own mention: device ticks are batched inside a
+  block (`Machine::tick_n`, flushed before anything that can reach the bus, so
+  `settle` still replays exactly), and the register file grew to **33 entries**
+  with the decoder rewriting a destination of `x0` to slot 32 — which deletes
+  the "re-zero x0 after every instruction" store outright.
+
+### Invalidation — the part that fails silently
+
+The guest demand-pages and the swapper decrypts code straight into RAM, so
+self-modification by DMA is real here. Four paths, all covered:
+
+1. `Machine::code_gen` is a global generation counter. Bumping it makes every
+   block *and the whole decoded-op arena* unreachable in O(1) — no table walk,
+   no memset, so invalidation can be frequent without being expensive.
+2. `code_pg[]` flags physical pages that back decoded code (17-bit fold; every
+   backing region lands in a distinct range, so a data write never aliases a
+   code page, and a fold collision could only over-invalidate). Every physical
+   write probes it; a hit clears the flag *and* bumps the generation. Because
+   the flag is only ever cleared together with a bump, **"a block exists ⇒ its
+   page is flagged" holds at all times**, which is what makes a missed
+   invalidation impossible.
+3. **UDMA writes bypass `write*_phys` entirely** (`mem_w8` writes the region
+   vector directly). The SoC now records the address range it wrote and
+   `Machine` drains it after every SoC write. Missing this would have corrupted
+   the boot in exactly the way the swapper makes likely.
+4. A store *inside the block being executed* can rewrite a later instruction of
+   that same block. The generation bump alone does not help — the runner is
+   already walking the decoded ops — so it re-checks the generation after every
+   bus-touching op and bails out mid-block.
+
+`tests/cpu_smoke.rs` covers (1) and (4) plus a `run_slice`-vs-`step`
+equivalence test; **both invalidation tests were confirmed to fail when their
+guard is disabled**, so they discriminate rather than merely pass.
+
+### Benchmarking: three methods, three different answers
+
+The same change measured **2.09x** (alternating, min wall clock), **1.47-1.56x**
+(alternating, min user CPU) and **1.32x** (paired concurrent, user CPU, very
+tight at 1.29-1.35 over 5 reps). They are not reconcilable by picking a winner:
+
+- **min wall** overstates, because the base's best window happened to be worse
+  than the optimised build's;
+- **paired concurrent** understates for two reasons: the faster variant finishes
+  early and leaves the slower one running *uncontended* for the rest of the
+  window, and the two variants have different memory footprints so sharing L3
+  penalises the block cache (256 KB block table + op arena) more than the
+  baseline;
+- **alternating, min user CPU** avoids both and is what the 1.47x above uses.
+
+Rule of thumb going forward: *paired concurrent is right for small deltas
+between variants of similar footprint; alternating min-user-CPU is right when
+one variant is much faster or has a different working set.* Always report the
+method and the rep count.
+
+### Remaining headroom, in size order
+
+- **The interrupt-sampling cadence is now the single biggest cost.** Tier B's
+  1.85x comes almost entirely from calling `mip_ext()` -> `Soc::irq_pending()`
+  -> `settle()` 64x less often. An *exact* version of that win — memoizing the
+  aggregate so a settle that changes no device does not force a recompute —
+  would keep the golden. This belongs to whoever owns the interrupt-check
+  cadence, not to the block engine. (Part of the 1.85x is also the guest simply
+  doing different work on the shifted timeline; treat it as an upper bound.)
+- Data-path `load`/`store` still run the full `translate` (TLB index, 12-byte
+  entry copy, `perm_ok`) per access — a separate lane.
+- Instruction fusion (lui+addi, auipc+jalr, cmp+branch) inside a block: with
+  12.6 instructions per block entry the dispatch itself is no longer the
+  bottleneck the per-instruction loop made it, but fusion still removes real
+  work.
+- Block linking (remembering the successor of a block that ends in a direct
+  jump) saves the `fetch_page` + table probe, worth maybe 5%; the interrupt
+  check would still have to run at the boundary for exactness.
