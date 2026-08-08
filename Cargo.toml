@@ -9,4 +9,11 @@ crate-type = ["cdylib", "rlib"]
 [profile.release]
 opt-level = 3
 lto = true
-panic = "abort"
+# NOTE: `panic = "abort"` deliberately does NOT live here. Setting it on the
+# release profile builds the rlib with `abort` while the test harness needs
+# `unwind`, which makes `cargo test --release` fail outright with
+#   error: the crate `baomulator` requires panic strategy `abort` which is
+#          incompatible with this crate's strategy of `unwind`
+# It is not needed anywhere either: wasm32-unknown-unknown has no unwinder, so
+# abort is already that target's default — verified by building the wasm module
+# with and without `-C panic=abort` and getting byte-identical output.
