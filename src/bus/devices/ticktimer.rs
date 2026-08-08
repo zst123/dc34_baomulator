@@ -85,4 +85,20 @@ impl TickTimer {
             0
         }
     }
+
+    /// Nanoseconds of further `tick` after which `irq_pending` could change;
+    /// `u64::MAX` = never (only a register write can move it). Lets the SoC
+    /// memoize the aggregate interrupt state (see `Soc::irq_cache`).
+    ///
+    /// `tick` can only ever *set* EV_PENDING, and only on a millisecond
+    /// boundary at which the alarm is active, so the answer is the time to the
+    /// boundary that first makes `time >= target` — and, when the alarm is
+    /// already active, simply the next boundary (`tick` needs `ticks > 0`).
+    pub fn irq_change_dt(&self) -> u64 {
+        if self.ev_enable & 1 == 0 || self.ev_pending & 1 != 0 {
+            return u64::MAX; // output already pinned for any amount of time
+        }
+        let ticks_needed = self.target.saturating_sub(self.time).max(1);
+        ticks_needed.saturating_mul(NS_PER_TICK).saturating_sub(self.ns_acc)
+    }
 }

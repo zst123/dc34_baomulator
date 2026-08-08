@@ -78,4 +78,20 @@ impl Timer0 {
             0
         }
     }
+
+    /// Nanoseconds of further `tick` after which `irq_pending` could change;
+    /// `u64::MAX` = never (only a register write can move it). Lets the SoC
+    /// memoize the aggregate interrupt state (see `Soc::irq_cache`).
+    ///
+    /// `tick` only ever *sets* EV_PENDING, and only once `counts` — the fclk
+    /// counts accrued in `tick`, `(ns_acc + ns*7)/10` — reaches the current
+    /// value (with `counts > 0` required, so a `value` of 0 still needs one
+    /// count).
+    pub fn irq_change_dt(&self) -> u64 {
+        if !self.ev_enable || self.ev_pending || !self.en {
+            return u64::MAX; // output already pinned for any amount of time
+        }
+        let need_acc = (self.value as u64).max(1).saturating_mul(10);
+        (need_acc.saturating_sub(self.ns_acc) + 6) / 7
+    }
 }

@@ -66,6 +66,41 @@ pub struct Soc {
     /// by DMA" case the swapper's page decryption creates.
     pub dma_lo: u32,
     pub dma_hi: u32,
+    /// Memoized `irq_pending` aggregate, plus the two things that can make it
+    /// stale. The run loop samples the interrupt lines every 64 instructions —
+    /// ~47 M times over the 3e9-instruction boot — and each sample used to cost
+    /// a `settle` (five device ticks plus the cross-device `sync`) and a scan of
+    /// all 20 IRQARRAYs, touching a cache line in nearly every peripheral. The
+    /// answer almost never changes.
+    ///
+    /// The cache is **exact**, not an approximation. Exactly two kinds of event
+    /// can change the aggregate:
+    ///
+    /// 1. A device access through this SoC's bus entry points, or a host-side
+    ///    injection (`Machine::irq_invalidate`, used by the button/pin APIs).
+    ///    Every one of them sets `irq_dirty`. Note reads count too: they are
+    ///    rare (~0.34 % of loads) and some of them mutate (DKPC FIFO pops).
+    /// 2. The passage of virtual time. Of everything `settle` advances, only
+    ///    TICKTIMER (ms alarm) and TIMER0 (countdown) can move an interrupt
+    ///    line, and both can only ever *set* their pending bit. SUSRES and
+    ///    D11CTIME just move counters, BIO has no interrupt output, and the
+    ///    `sync` wires (DKPC edge → AO_SYSCTRL → IRQARRAY2 line 14, IOX → OLED,
+    ///    SPIM chip-selects) are driven by MMIO and host input, never by time.
+    ///    So those two devices each report the earliest deferred-nanosecond
+    ///    count at which their own line could move (`irq_change_dt`), and
+    ///    `irq_deadline` is the earlier of the two in absolute virtual time.
+    ///
+    /// Skipping the `settle` along with the recompute stays exact for the same
+    /// reason batching `tick` is: nothing observes device state in between, and
+    /// every observation point (MMIO, `Machine::settle`, this function when it
+    /// does recompute) settles first, so the replay is unchanged.
+    irq_cache: u32,
+    irq_dirty: bool,
+    /// Absolute virtual ns at which `irq_cache` expires; `u64::MAX` = only an
+    /// access can invalidate it.
+    irq_deadline: u64,
+    /// Instrumentation: how many samples actually had to recompute.
+    pub irq_recomputes: u64,
 }
 
 pub const ONEWAY_BASE: u32 = 0x603d_a000;
@@ -175,6 +210,10 @@ impl Soc {
             pend_calls: 0,
             dma_lo: u32::MAX,
             dma_hi: 0,
+            irq_cache: 0,
+            irq_dirty: true,
+            irq_deadline: 0,
+            irq_recomputes: 0,
         }
     }
 
@@ -192,6 +231,7 @@ impl Soc {
     /// OWC hardware semantics: write of 0 to a slot address increments the
     /// shadow counter (writes of other values are ignored).
     pub fn owc_write(&mut self, addr: u32, val: u32) {
+        self.irq_invalidate();
         let slot = ((addr - ONEWAY_BASE) / ONEWAY_STRIDE) as usize;
         if slot < 256 && val == 0 {
             self.owc[slot] = self.owc[slot].saturating_add(1);
@@ -209,6 +249,7 @@ impl Soc {
 
     /// Load bytes into SoC-owned storage (SPI flash XIP image at 0x7000_0000).
     pub fn load_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
+        self.irq_invalidate();
         if addr >= XIP_BASE {
             return self.flash.load_image(addr - XIP_BASE, bytes);
         }
@@ -443,6 +484,7 @@ impl Soc {
     // ---- external interface (called by Machine) ----
 
     pub fn read32(&mut self, addr: u32) -> u32 {
+        self.irq_invalidate();
         self.settle();
         let v = self.route_read(addr);
         self.sync();
@@ -450,6 +492,7 @@ impl Soc {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32, mem: &mut Vec<MemRegion>) {
+        self.irq_invalidate();
         self.settle();
         self.route_write(addr, val);
         // execute any UDMA transfers triggered by the write
@@ -487,6 +530,7 @@ impl Soc {
     }
 
     pub fn read8(&mut self, addr: u32) -> u8 {
+        self.irq_invalidate();
         self.settle();
         if addr >= XIP_BASE {
             return self.flash.data.get((addr - XIP_BASE) as usize).copied().unwrap_or(0xff);
@@ -497,6 +541,7 @@ impl Soc {
         self.read32(addr & !3) as u8
     }
     pub fn read16(&mut self, addr: u32) -> u16 {
+        self.irq_invalidate();
         self.settle();
         if (0x4002_0000..0x4002_0000 + 0x2600).contains(&addr) {
             return self.combohash.seg_read(addr - 0x4002_0000, 2) as u16;
@@ -504,6 +549,7 @@ impl Soc {
         self.read32(addr & !3) as u16
     }
     pub fn write8(&mut self, addr: u32, val: u8, mem: &mut Vec<MemRegion>) {
+        self.irq_invalidate();
         self.settle();
         if (0x4002_0000..0x4002_0000 + 0x2600).contains(&addr) {
             self.combohash.seg_write(addr - 0x4002_0000, 1, val as u32);
@@ -512,6 +558,7 @@ impl Soc {
         self.write32(addr & !3, val as u32, mem)
     }
     pub fn write16(&mut self, addr: u32, val: u16, mem: &mut Vec<MemRegion>) {
+        self.irq_invalidate();
         self.settle();
         if (0x4002_0000..0x4002_0000 + 0x2600).contains(&addr) {
             self.combohash.seg_write(addr - 0x4002_0000, 2, val as u32);
@@ -585,10 +632,43 @@ impl Soc {
         self.sync();
     }
 
+    /// Note that something other than the passage of time may have moved an
+    /// interrupt line, so the memoized aggregate must be rebuilt. Every bus
+    /// entry point below calls this; host-side injections that reach into a
+    /// device model directly (`emu_set_button`, `emu_set_pin`, and the tests
+    /// that drive `soc.dkpc`/`soc.irqarray` by hand) must call it through
+    /// `Machine::irq_invalidate`.
+    #[inline]
+    pub fn irq_invalidate(&mut self) {
+        self.irq_dirty = true;
+    }
+
     /// Pending bits for custom CSR 0xDC0: bit N = IRQARRAYn, 20=ticktimer,
     /// 21=susres, 22=mailbox, 30=timer0.
+    ///
+    /// Memoized; see `irq_cache` for why that is exact.
+    #[inline]
     pub fn irq_pending(&mut self) -> u32 {
+        if !self.irq_dirty && self.time_ns() < self.irq_deadline {
+            return self.irq_cache;
+        }
+        self.irq_recompute()
+    }
+
+    #[inline(never)]
+    fn irq_recompute(&mut self) -> u32 {
         self.settle();
+        let p = self.irq_aggregate();
+        self.irq_cache = p;
+        self.irq_dirty = false;
+        self.irq_recomputes += 1;
+        // `settle` left nothing deferred, so virtual time is `settled_ns`.
+        let dt = self.ticktimer.irq_change_dt().min(self.timer0.irq_change_dt());
+        self.irq_deadline = self.settled_ns.saturating_add(dt);
+        p
+    }
+
+    fn irq_aggregate(&mut self) -> u32 {
         let mut p = 0u32;
         for (i, a) in self.irqarray.iter_mut().enumerate() {
             if a.irq_pending() != 0 {

@@ -382,8 +382,20 @@ impl Machine {
     }
 
     /// Aggregate pending bits for the custom 0xDC0 CSR.
+    ///
+    /// Memoized inside the SoC. Every bus access invalidates the memo itself,
+    /// but code that reaches *around* the bus into a device model — host input
+    /// injection, tests driving `soc.dkpc`/`soc.irqarray` by hand — must call
+    /// `irq_invalidate` afterwards or it can miss a wake-up.
     pub fn irq_pending(&mut self) -> u32 {
         self.soc.irq_pending()
+    }
+
+    /// Declare that a device's interrupt state may have been changed behind the
+    /// bus's back, so the next `irq_pending` must recompute. See `Soc::irq_cache`.
+    #[inline]
+    pub fn irq_invalidate(&mut self) {
+        self.soc.irq_invalidate();
     }
 
     /// Current virtual time in microseconds (CSR `time` reads).

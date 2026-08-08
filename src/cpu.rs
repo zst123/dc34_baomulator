@@ -201,8 +201,18 @@ pub struct Cpu {
     /// register-sized `Result<u32, Trap>`.
     xl_region: u32,
     xl_roff: u32,
+    /// Where the previous `run_slice` was cut off *by its instruction budget*,
+    /// so the next one can carry on inside the same decoded block. See
+    /// `save_resume`; `resume_pc == 0` means nothing is saved.
+    resume_pc: u32,
+    resume_i: u32,
+    resume_end: u32,
+    resume_gen: u32,
     pub stat_blocks: u64,
     pub stat_builds: u64,
+    /// Instrumentation: slices that carried on inside a block instead of
+    /// re-entering it.
+    pub stat_resumes: u64,
 }
 
 impl Cpu {
@@ -233,8 +243,13 @@ impl Cpu {
             blocks: Blocks::new(),
             xl_region: NO_REGION,
             xl_roff: 0,
+            resume_pc: 0,
+            resume_i: 0,
+            resume_end: 0,
+            resume_gen: 0,
             stat_blocks: 0,
             stat_builds: 0,
+            stat_resumes: 0,
         };
         // misa: RV32 + I M A C
         cpu.csr[CSR_MISA] = (1 << 30) | ext('i') | ext('m') | ext('a') | ext('c') | ext('s') | ext('u');
@@ -250,6 +265,9 @@ impl Cpu {
             e.valid = false;
         }
         self.fc_valid = false;
+        // A saved mid-block position is keyed on the *virtual* pc, so it only
+        // means anything while the mapping that produced it stands.
+        self.resume_pc = 0;
     }
 
     // ---- Sv32 translation ----
@@ -799,6 +817,11 @@ impl Cpu {
     ///
     /// Device time still advances once per instruction, so `settle` replays
     /// exactly as before.
+    ///
+    /// `budget` is an interrupt-sampling window (64 instructions), not a block
+    /// length, so it usually expires in the *middle* of a block. Picking the
+    /// block up again from its middle is what `resume_pc` is for — see
+    /// `save_resume` for why doing it the obvious way was expensive.
     pub fn run_slice(
         &mut self,
         mach: &mut Machine,
@@ -808,6 +831,11 @@ impl Cpu {
     ) -> (u32, u32) {
         let mut n = 0u32;
         let mut asleep = 0u32;
+        // Consume any saved mid-block position. Taking it here means a stale
+        // one can never survive a slice: it is only ever re-armed below.
+        let rpc = core::mem::take(&mut self.resume_pc);
+        let mut resume =
+            if rpc != 0 { Some((rpc, self.resume_i, self.resume_end, self.resume_gen)) } else { None };
         'outer: while n < budget {
             if self.wfi {
                 let merged = self.csr[CSR_MIP]
@@ -829,30 +857,27 @@ impl Cpu {
                 continue;
             }
             let mut pc = self.pc;
-            let (start, cnt) = match self.fetch_page(mach) {
-                Err(t) => {
-                    // instruction page fault: `instret` does not advance
-                    self.trap(t.cause, t.tval);
-                    n += 1;
-                    mach.tick(ns);
-                    asleep = 0;
-                    continue;
+            // Carrying on inside the block the previous slice was cut off in.
+            // Nothing has retired since, so the translation that produced it is
+            // still in force; `pc` is re-checked anyway (a trap taken by
+            // `check_interrupts` just above moves it) and so is `code_gen`,
+            // above, which covers any invalidation of the decoded code.
+            let (mut i, end) = match resume.take() {
+                Some((rpc, ri, rend, rgen)) if rpc == pc && rgen == mach.code_gen => {
+                    self.stat_resumes += 1;
+                    (ri, rend)
                 }
-                Ok(None) => {
-                    if self.pc_ring_on {
-                        self.note_pc(pc);
-                    }
-                    self.step_uncached(mach);
-                    n += 1;
-                    mach.tick(ns);
-                    asleep = 0;
-                    continue;
-                }
-                Ok(Some((region, page_off, ppn))) => {
-                    let pa = ppn | (pc & 0xfff);
-                    match self.find_or_build(mach, pa, region, page_off) {
-                        Some(v) => v,
-                        None => {
+                _ => {
+                    let (start, cnt) = match self.fetch_page(mach) {
+                        Err(t) => {
+                            // instruction page fault: `instret` does not advance
+                            self.trap(t.cause, t.tval);
+                            n += 1;
+                            mach.tick(ns);
+                            asleep = 0;
+                            continue;
+                        }
+                        Ok(None) => {
                             if self.pc_ring_on {
                                 self.note_pc(pc);
                             }
@@ -862,14 +887,29 @@ impl Cpu {
                             asleep = 0;
                             continue;
                         }
-                    }
+                        Ok(Some((region, page_off, ppn))) => {
+                            let pa = ppn | (pc & 0xfff);
+                            match self.find_or_build(mach, pa, region, page_off) {
+                                Some(v) => v,
+                                None => {
+                                    if self.pc_ring_on {
+                                        self.note_pc(pc);
+                                    }
+                                    self.step_uncached(mach);
+                                    n += 1;
+                                    mach.tick(ns);
+                                    asleep = 0;
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    self.stat_blocks += 1;
+                    (start, start + cnt)
                 }
             };
             asleep = 0;
-            self.stat_blocks += 1;
             let gen = mach.code_gen;
-            let end = start + cnt;
-            let mut i = start;
             // Device time owed for instructions already retired in this block.
             // Handing it over in one lump is exact as long as nothing observes
             // device state in between, so the batch is flushed before every op
@@ -913,6 +953,26 @@ impl Cpu {
             }
             if pend != 0 {
                 mach.tick_n(ns * pend, pend);
+            }
+            if i < end {
+                // The budget expired mid-block. Remember where, so the next
+                // slice picks the block up from here.
+                //
+                // This is pure caching — it changes no emulated state — but it
+                // is worth a lot, because the obvious alternative is what the
+                // code used to do: look the block up by the *physical address
+                // of its middle*, miss, and **build a second block** covering
+                // the tail. At a 64-instruction sampling window and 12.6
+                // instructions per block entry that happens once per window, so
+                // the cache filled with suffix blocks: 80 M block entries per
+                // 1e9 instructions instead of 49 M, 5.4x the block builds, and
+                // — because the decoded-op arena then fills 1.8x faster and
+                // recycling it invalidates *everything* — 1.8x the full-cache
+                // invalidations, each followed by a re-decode storm.
+                self.resume_pc = pc;
+                self.resume_i = i;
+                self.resume_end = end;
+                self.resume_gen = gen;
             }
         }
         (n, asleep)

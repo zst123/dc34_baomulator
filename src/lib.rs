@@ -186,6 +186,9 @@ pub extern "C" fn emu_set_button(e: *mut Emulator, idx: u32, pressed: bool) {
         let now_ms = (e.mach.time_ns() / 1_000_000) as u32;
         e.mach.soc.dkpc.key_event(node, pressed, now_ms);
         e.mach.soc.iox.set_button_matrix(row, col, pressed);
+        // these reach around the bus, so the memoized interrupt aggregate has
+        // to be told; without this a wake-on-keypress can be missed entirely
+        e.mach.irq_invalidate();
     }
 }
 
@@ -210,6 +213,8 @@ pub extern "C" fn emu_set_pin(e: *mut Emulator, port: u32, bit: u32, level: bool
     let e = unsafe { &mut *e };
     e.mach.settle();
     e.mach.soc.iox.set_pin(port as usize, bit as u8, level);
+    // reaches around the bus — see `emu_set_button`
+    e.mach.irq_invalidate();
 }
 
 /// Read back the resolved level of an IOX pin (output drive, external input
@@ -466,6 +471,16 @@ pub extern "C" fn emu_code_inval(e: *mut Emulator) -> u64 {
 pub extern "C" fn emu_stat_blocks(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_blocks }
 #[no_mangle]
 pub extern "C" fn emu_stat_builds(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_builds }
+/// How many interrupt samples missed the memoized aggregate. The run loop asks
+/// every `irq_sample_every` instructions; this is what it actually cost.
+#[no_mangle]
+pub extern "C" fn emu_stat_irq_recomputes(e: *mut Emulator) -> u64 {
+    unsafe { &*e }.mach.soc.irq_recomputes
+}
+/// How many interrupt-sampling windows resumed inside the block they had cut in
+/// half, instead of entering (and building) a block starting in its middle.
+#[no_mangle]
+pub extern "C" fn emu_stat_resumes(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_resumes }
 
 #[no_mangle]
 pub extern "C" fn emu_time_ns(e: *mut Emulator) -> u64 {
