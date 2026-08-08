@@ -12,3 +12,9 @@
 # Agent worktrees (git worktree add). The branches they point at are real refs
 # in this repo; only the checkouts are disposable.
 /.claude/
+
+# Browser benchmark records (tools/wasmbench.py) and any extra .wasm dropped
+# into web/ to A/B against the shipped one. Only web/baomulator.wasm is tracked.
+/bench-results.jsonl
+/web/*.wasm
+!/web/baomulator.wasm

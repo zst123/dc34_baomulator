@@ -15,6 +15,22 @@ python3 tools/rv32diff.py > /tmp/cases.txt
 cargo build --release --quiet --bins
 /tmp/baomulator-target/release/difftest < /tmp/cases.txt | tail -1
 
+# The committed browser module is the product, and nothing else in this script
+# touches it: every other check runs the native binary, so a stale
+# web/baomulator.wasm is invisible. It has already happened once — the module
+# shipped for a while without the decoded-block engine, costing browser users
+# ~1.3x. The wasm build is reproducible, so a plain md5 comparison is enough.
+echo "== committed wasm is current =="
+cargo build --release --quiet --target wasm32-unknown-unknown
+FRESH="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/baomulator.wasm"
+if cmp -s "$FRESH" web/baomulator.wasm; then
+  echo "  PASS: web/baomulator.wasm matches a fresh build"
+else
+  echo "  STALE: web/baomulator.wasm differs from a fresh build — run ./build.sh"
+  echo "    committed $(md5sum < web/baomulator.wasm) $(stat -c%s web/baomulator.wasm) bytes"
+  echo "    fresh     $(md5sum < "$FRESH") $(stat -c%s "$FRESH") bytes"
+fi
+
 echo "== boot milestones =="
 MAX="${1:-2000000000}"
 LOG=/tmp/baomulator-check.log

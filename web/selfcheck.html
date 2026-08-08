@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Baomulator self-check</title></head>
+<body>
+<p style="font:13px system-ui">Loading <code>index.html</code> and watching its
+console for boot milestones. The verdict is POSTed to
+<code>tools/wasmbench.py</code>; opened directly, this just runs the emulator in
+the frame below.</p>
+<iframe id="f" src="index.html" width="900" height="1200"></iframe>
+<script>
+// Does the *product page* still boot in a real browser? Everything else in the
+// repo checks the native binary or a synthetic bench page; this drives
+// index.html + main.js exactly as a user receives them. Same-origin iframe, so
+// the real page's console and status line can be read directly.
+//   python3 tools/wasmbench.py --browser /snap/bin/firefox --headless \
+//       --page selfcheck.html --no-record
+const post = (o) => fetch("/bench-result", {
+  method: "POST", headers: {"content-type": "application/json"},
+  body: JSON.stringify(o)
+});
+const MILESTONES = ["Xous Loader", "Setting up heap", "Kernel signature check"];
+let waited = 0;
+const iv = setInterval(() => {
+  waited += 2;
+  let d;
+  try { d = document.getElementById("f").contentDocument; } catch (e) { d = null; }
+  const con = d && d.getElementById("console");
+  const st  = d && d.getElementById("status");
+  const text = con ? con.textContent : "";
+  const hit = MILESTONES.filter((m) => text.includes(m));
+  if (hit.length === MILESTONES.length || waited >= 200) {
+    clearInterval(iv);
+    post({
+      selfcheck: true,
+      waitedSec: waited,
+      milestonesHit: hit,
+      status: st ? st.textContent : "(no status)",
+      consoleChars: text.length,
+      consoleTail: text.slice(-500),
+      ua: navigator.userAgent,
+    });
+  }
+}, 2000);
+</script>
+</body></html>

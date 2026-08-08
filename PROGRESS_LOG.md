@@ -1713,3 +1713,253 @@ method and the rep count.
 - Block linking (remembering the successor of a block that ends in a direct
   jump) saves the `fetch_page` + table probe, worth maybe 5%; the interrupt
   check would still have to run at the boundary for exactness.
+
+
+## 2026-08-09 — WASM: the browser build measured for the first time (agent-WASM)
+
+Every optimization in this repo had been validated on the native `boot_test`
+binary. Nothing had ever measured `web/baomulator.wasm`, which is the product.
+Two things came out of doing so: the shipped module was **stale by a whole
+optimization pass**, and the wins do transfer to wasm — slightly better than
+they do natively.
+
+### There IS a wasm runtime on this box (earlier reports said otherwise)
+
+No node, deno, bun, wasmtime, wasmer, wasm3, chrome or wabt. But **snap Firefox
+152 runs headless and executes wasm fine**, and it is what the numbers below
+come from. It looks broken because it fails in three different silent ways —
+all now handled by `tools/wasmbench.py`, and worth knowing before anyone
+concludes again that the box has no runtime:
+
+1. `/usr/bin/firefox` is a shim that runs `xdg-settings get default-web-browser`
+   before exec'ing the snap. That call can hang forever. Use `/snap/bin/firefox`.
+2. Headless with no explicit size logs `RenderCompositorSWGL failed mapping
+   default framebuffer` and then **never loads the page at all** — no error, no
+   exit. Needs `MOZ_HEADLESS_WIDTH`/`HEIGHT`, `--window-size` and
+   `gfx.webrender.software`.
+3. The profile must not be a dot-directory under `$HOME` (snap confinement
+   cannot read those) and must be **fresh**, with no Firefox left over from a
+   previous run: a killed browser leaves the profile in a state where the next
+   launch sits silently forever. `pgrep -f benchprofile` before blaming anything
+   else.
+
+`--screenshot` was never made to work; the page POSTs its result back to the
+harness's own HTTP server instead, which is more useful anyway.
+
+### `web/baomulator.wasm` was stale — the browser never got the block engine
+
+The committed module is **md5 `df429125`, 109,298 bytes**, and a clean rebuild
+of `5975e39` (the agent-LOOP merge) reproduces that md5 exactly. HEAD builds to
+`e1a35a8e`, 121,679 bytes. Two independent confirmations that the blob predates
+agent-BLOCK: it still contains `Cpu::exec32`/`Cpu::exec16`, which the decoded-op
+work deleted, and it does not export `emu_set_fast`, `emu_stat_blocks`,
+`emu_stat_builds` or `emu_code_inval`. The blob was refreshed in the *merge*
+commit `58b468e` but from the pre-merge tree.
+
+**So the last ~1.3x of browser throughput had been written, tested, merged and
+then not shipped.** Rebuilt here. The wasm build is reproducible: the same
+source built into two different `CARGO_TARGET_DIR`s gives byte-identical output.
+
+### Measured, in Firefox 152 headless, real firmware from reset
+
+`tools/wasmbench.py` drives `web/bench.html`, which runs `emu_run` in
+1,000,000-instruction slices at 10 ns/instruction — the same shape as
+`boot_test`. 50M instructions of untimed warm-up (module instantiation, the
+engine tiering up, the loader), then 100M timed. Two interleaved passes; another
+agent was building on the box during pass 2, so take best-of-pass, and treat
+`steady state` (median 1M-insn slice over the last 60%) as the real number.
+
+| module | overall MIPS (p1 / p2) | steady MIPS (p1 / p2) | wasm heap |
+|---|---|---|---|
+| `14fdcb3` initial commit | 3.92 / 3.47 | 3.77 / 3.57 | 26.9 MiB |
+| `5975e39` = what was shipped | 10.37 / 7.83 | 10.42 / 8.13 | 26.9 MiB |
+| `58b468e` HEAD | 11.35 / 11.37 | **13.51 / 14.29** | **39.6 MiB** |
+
+- **The optimizations transfer.** initial → HEAD is **3.6-3.8x** in steady state.
+  Native measured 2.21 × 1.05 × 1.47 ≈ 3.4x cumulative, so wasm gained slightly
+  *more* than x86-64 did. The worry that the block engine might reverse under
+  wasm was wrong.
+- **Shipping the rebuild is worth ~1.3x** to every browser user (10.4 → 13.5
+  steady). This is the single largest browser-side win available and it required
+  no code change.
+- HEAD is by far the most *stable* variant across runs (11.35 / 11.37, 8.81 s /
+  8.80 s in `emu_run`); the older builds swing 25% with load.
+
+### How far behind native is the browser? Closer than it first looked
+
+`boot_test 150000000` on the same box, same window, three runs:
+`wall=6.72/6.12/5.68 s`, `user=3.88/4.11/4.06 s` — so **38.7 MIPS of native CPU
+work, 26.4 MIPS of native wall clock**. Against the browser's 11.4 MIPS typical
+that is 2.3-3.4x; but the *best* browser window observed for the same module was
+**33.7 MIPS**, which is faster than native wall clock on this contended box.
+
+Two things follow. The wasm penalty here is roughly **2-3x, not the ~6x a single
+early measurement suggested** — the first browser number was taken while the box
+was loaded and the native one was not. And the native 38.7 MIPS is itself half
+the 80.4 MIPS this log records for the same build in a quieter session, which is
+the same host-drift warning as every previous perf entry, now confirmed to apply
+to browser measurements too.
+
+### Benchmarking caveat, again, and worse than natively
+
+The browser adds two failure modes on top of the VM's usual noise. **Engine
+tier-up**: the first measured slice can be half the steady rate, so a short run
+measures the compiler, not the emulator — hence the untimed warm-up. **Run
+order**: the codegen-variant sweep below produced steady-state medians of 12.5,
+17.0, 17.2 and 33.3 MIPS for modules whose *total* `emu_run` time differed by
+under 10%, purely by position in the sequence, while another agent's build came
+and went on the same 4 cores. **Only alternating A/B runs mean anything here**,
+and total time for a fixed instruction count is a far more robust statistic than
+any percentile of the slice distribution. The three-build table above is trusted
+because it is two interleaved passes and HEAD repeated to 0.2%.
+
+### The wasm-specific cost of the block engine: +12.7 MiB of linear memory
+
+26.9 → 39.6 MiB. That is `OPS_CAP = 1 << 20` decoded ops × 8 B = 8 MiB of arena,
+the 16,384 × 16 B = 256 KiB block table, and the allocator headroom around them.
+On the real boot the arena is barely used: 93,328 block builds in 150M
+instructions at 9.6 instructions per entry is ~0.9M ops, so the cap is reached
+about once per 150M instructions. `OPS_CAP` is a pure cache-size knob —
+`invalidate_code()` only bumps a generation counter, so shrinking it cannot
+change emulated behaviour or the golden — which makes it the obvious lever if
+browser memory matters (a phone tab, several instances on a page).
+
+### JS driver: the frame budget was being blown by a single slice
+
+`web/main.js` ran `while (performance.now() - t0 < 12) emu_run(E, 250_000, 10)`.
+`emu_run` is synchronous, so the frame overruns by however long the *last* slice
+takes — and at the throughput actually measured, 250,000 instructions is **18-24
+ms**, i.e. one slice already exceeded the whole 12 ms budget, guaranteeing
+dropped frames and laggy input. On a phone at a few MIPS it is most of a second.
+Now sized from observed throughput, targeting a quarter of the budget, so the
+overrun is bounded by ~3 ms instead of a whole slice. The status line reports
+the observed MIPS.
+
+Also fixed: `consoleEl.textContent +=` grew without bound — the wasm side caps
+its console buffer, but the DOM side kept every byte the guest ever printed in
+one text node and recopied the lot every 250 ms. Now a bounded 200k-char tail.
+
+Not a bottleneck, checked: `sync_host`'s 64 KiB framebuffer copy only runs when
+the OLED is dirty, at most a handful of times per frame, and `putImageData` is
+once per rAF.
+
+### Module shape (`tools/wasmstat.py`, no wabt needed)
+
+HEAD, 121,679 B: code 93,650 (77%), name section 15,089 (12.4%), data 11,190
+(9.2%). 238 functions; the four biggest are `Cpu::exec_op` (7,652),
+`Soc::write32` (7,627), `ComboHash::write` (5,926), `Soc::new` (5,870).
+`Cpu::run_slice` is 1,439 B / 625 wasm instructions and looks sane — no spilled
+mess, 32% `local.get`, one `call` per bus-touching op.
+
+rustc already enables bulk-memory, sign-ext, multivalue, mutable-globals,
+reference-types and nontrapping-fptoint for this target; the module actually
+uses 75 bulk-memory ops and 6 sign-ext ops. `-C target-feature=-bulk-memory`
+changes the module by 3 bytes, so there is nothing to win there.
+
+### Dead ends and non-wins, so nobody re-runs them
+
+- **`-C strip=symbols`**: 121,679 → 106,357 B (-12.6%). Pure download size; zero
+  runtime effect. It deletes the name section, which is what makes a browser
+  profile of this module readable at all. Not worth it for a debugging-oriented
+  emulator unless someone is optimising first paint.
+- **`-C codegen-units=1`**: -283 bytes. `lto = true` already merges everything.
+- **`-C target-feature=+simd128`**: -1,139 bytes and 337 SIMD ops emitted, but
+  all of them in cold code (`ComboHash::write`, `Soc::new`, `render_page_col`) —
+  `Cpu::exec_op` is byte-identical in size. There is no vectorisable work in a
+  scalar RV32 interpreter.
+
+### `wasm-opt` (binaryen 131): 20% smaller, and measurably *slower*
+
+Binaryen is not a crate, so the no-external-crates rule does not settle it; it
+was fetched to `/var/tmp` purely to measure, and **nothing in the build was
+changed**. On HEAD's 121,679-byte module:
+
+| | bytes | vs rustc |
+|---|---|---|
+| rustc `opt-level=3, lto=true` | 121,679 | — |
+| `-C strip=symbols` (no binaryen) | 106,357 | -12.6% |
+| `wasm-opt -O2` | 98,590 | -19.0% |
+| `wasm-opt -O3` | 97,134 | -20.2% |
+| `wasm-opt -O4` | 97,214 | -20.1% |
+| `wasm-opt -Oz` | 96,871 | -20.4% |
+
+Most of that is the name section, which wasm-opt drops; against a *stripped*
+rustc build the genuine code saving is 84,307 vs 93,650 bytes of code section,
+about 10%. It also merges 238 functions into 168, the largest becoming 16 KB.
+
+**And that merging costs throughput.** Paired alternating runs, same 60M
+instructions after a 60M warm-up, comparing total time inside `emu_run`:
+
+| pair | rustc `head.wasm` | `wasm-opt -O4` | |
+|---|---|---|---|
+| 1 | 5.68 s | 6.17 s | -8.6% |
+| 2 | 5.39 s | 5.87 s | -8.9% |
+| 3 | 6.81 s | 9.53 s | -39.9% |
+| 4 | 1.78 s | 8.48 s | host drifted 4x mid-pair; unusable |
+
+`-O4` lost every pair. The mechanism is visible in the first-slice number: 10.6
+MIPS for the rustc module vs 7.4 and 2.4 for the binaryen one. Inlining the hot
+interpreter into one enormous function makes Firefox's baseline tier worse and
+its optimizing tier slower to arrive, and this workload never stops paying for
+that. **Recommendation: do not adopt wasm-opt for throughput.** If first-paint
+size ever matters, `-C strip=symbols` gets two thirds of the size win with no
+codegen change at all — at the cost of a profileable module.
+
+### Ranked list of wasm-specific work, by measured expected value
+
+1. **Rebuild and commit `web/baomulator.wasm` whenever the core changes.**
+   Measured 10.4 → 13.5-14.3 MIPS steady, ~1.3x, for zero code. It was stale by
+   a whole optimization pass. `check_boot.sh` now compares the committed module
+   against a fresh build and says `STALE` if they differ — this failure mode is
+   invisible otherwise, because every other check runs the native binary.
+   `web/selfcheck.html` covers the other browser-only blind spot: whether
+   `index.html` + `main.js` + the committed wasm actually boot.
+2. **Adaptive slice sizing in `main.js`** (done). Does not change throughput;
+   removes a guaranteed 6-12 ms frame overrun on desktop and a catastrophic one
+   on a slow device. This is what the user actually feels.
+3. **`OPS_CAP` 1<<20 → 1<<18** (not applied, needs a paired throughput run).
+   Browser heap 31.5 → 27.4 MiB at 100M instructions; the arena reaches its cap
+   about once per 150M instructions, and shrinking it cost 3.4% more block
+   builds (82,799 → 85,603) and 2 extra invalidations. It cannot change
+   behaviour — `invalidate_code()` only bumps a generation counter — so the only
+   question is whether the extra rebuild work is free. Worth doing if the badge
+   is ever embedded more than once on a page or run on a phone.
+4. **`-C strip=symbols`** — -12.6% download, no runtime effect, costs the name
+   section that makes a browser profile readable. Ship-time decision, not a
+   perf one.
+5. **`wasm-opt`** — negative, see above.
+6. **`-C target-feature=+simd128`** — nothing to win. It emits 337 SIMD ops but
+   every one lands in cold code (`ComboHash::write`, `Soc::new`,
+   `render_page_col`); `Cpu::exec_op` is byte-identical. A scalar RV32
+   interpreter has no vectorisable inner loop. It also raises the browser
+   floor for no benefit.
+7. **`-C target-feature=-bulk-memory`** — 3 bytes. Nothing there either way.
+8. **`opt-level = "z"`/`"s"`** — not measured. An interpreter's hot loop is
+   exactly the code that `z` hurts; there is no reason to expect a win, and the
+   size lever is `strip` anyway.
+
+**Where the remaining browser headroom actually is:** not in the module. Every
+knob in the list above is worth a few percent at best; the gap to native is
+worth several times more, and closing it is a core-engine question (block
+linking, instruction fusion, the interrupt-sampling cadence). The encouraging
+result of this pass is that core-engine wins measured on x86-64 do carry over —
+this one carried over slightly better than it measured natively — so the
+existing native benchmarking loop is not misleading anyone about direction, only
+about the browser's absolute speed.
+
+**How loaded this box was:** `load average: 13.27` on 4 cores while these ran,
+with at least one other agent building. The same module measured 8.81 MIPS and
+33.73 MIPS in two runs twenty minutes apart. Absolute browser MIPS from this
+session are worth nothing; only the paired and interleaved comparisons are.
+
+### Verification of this pass
+
+`./build.sh` works; `web/baomulator.wasm` is now `e1a35a8e`, 121,679 bytes, and
+a second build into an independent `CARGO_TARGET_DIR` produced the identical
+md5. `cargo test` and `cargo test --release`: **23 passed / 0 failed** each (23,
+not 26 — this worktree is based on `58b468e`; the extra tests live on a later
+branch, and no Rust source was touched here). Differential test: **8000 cases,
+0 mismatches**. Golden: `boot_test 3000000000` →
+**`1550bd17ceb9d6815fa4df7372c06ca8`**, unchanged. `web/selfcheck.html` in
+headless Firefox reached "Xous Loader", "Setting up heap" and "Kernel signature
+check by key @ 2/2(beta) pq beta OK" in 30 s with the new `main.js`.
