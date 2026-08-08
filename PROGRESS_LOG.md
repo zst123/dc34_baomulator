@@ -1713,3 +1713,131 @@ method and the rep count.
 - Block linking (remembering the successor of a block that ends in a direct
   jump) saves the `fetch_page` + table probe, worth maybe 5%; the interrupt
   check would still have to run at the boundary for exactness.
+
+## 2026-08-09 — agent-CAM: the camera retry phase measured, explained, and half-fixed
+
+### 1. The retry phase costs 1.19e9 instructions / 13.7 s of emulated time
+
+Measured with a new `src/bin/camprof.rs` (per-console-line insn + emulated-time
+stamps, pc-ring histogram, per-ASID attribution), pressing Center at 3.5e9:
+
+```
+[  3500000000 insn /  132.31 s ] >>> PRESS Center
+[  3872200000 insn /  136.32 s ] warmed up decoder with Ver1
+[  3875800000 insn /  136.38 s ] Camera pid 0, mid 0            (main.rs:534)
+[  3912600000 insn /  137.15 s ] 320x240 resolution setup ...   (main.rs:541)
+[  4163400000 insn /  139.66 s ] WARN Retrying camera start-up sequence 1/3
+[  4425200000 insn /  142.94 s ] WARN Retrying camera start-up sequence 2/3
+[  4687200000 insn /  146.01 s ] WARN Retrying camera start-up sequence 3/3
+[  4687400000 insn /  146.02 s ] ERR  Couldn't start camera, rebooting whole system
+[  4690800000 insn /  146.03 s ] [emu] SYSCTRL reset requested (ignored)
+```
+
+- press -> give-up: **1,187,400,000 insns / 13.71 s emulated**.
+- That is **~40% of a whole boot** (the settled UI is reached at ~3.0e9), and
+  25% of the 4.69e9 run needed to observe it.
+- Per attempt: ~259 M insns / 3.08 s, of which the *frame wait* alone is
+  **250.8 M insns / 2.51 s** (the window from `320x240 resolution setup` to
+  `Retrying ... N/3`). Camera register set-up (read_id + `init()` + slicing) is
+  only 36.8 M insns / 0.77 s of that; the boot-time init at main.rs:355 is
+  10.6 M / 0.48 s.
+
+**NEW: the firmware wants to reboot.** After 3/3 it prints
+`Couldn't start camera, rebooting whole system` (main.rs:591) and hits SYSCTRL
+reset, which the emulator logs and ignores. So the "dead-end screen" is really
+"the badge tried to reboot and we swallowed it".
+
+### 2. WHY it is slow: bao_video busy-polls `Ticktimer::elapsed_ms()`
+
+`src/bin/camsys.rs` samples the per-ASID last-user-pc and the last U-mode ecall
+args (`emu_lastpc_enable` / `emu_lastcall_get`) across the wait window:
+
+```
+window 3915200000 -> 4166100000 insn (2.509 s)
+  asid  11  pc 0x00089680   4697     <- bao_video (PID 11)
+  asid   4  pc 0x00032fc0   4867     <- xous-ticktimer (PID 4)
+  asid   4  pc 0x00031cc0   4415
+  asid  11  a0=16 a1=5 a2=5 a3=0   5001   SendMessage(cid 5, BlockingScalar, op 0)
+  asid   4  a0=41                  4985   ReplyAndReceiveNext
+```
+
+`a2=5` is `Message::BlockingScalar`, `a3=0` is ticktimer `Opcode::ElapsedMs`.
+So the loop is **bao_video @ user pc ~0x0008_9680 (ASID 11) issuing a blocking
+`elapsed_ms()` to the ticktimer server (ASID 4) as fast as the kernel can turn
+the IPC round trip around**, for ~2.5 s, three times. CPU split over the window:
+bao_video 51%, ticktimer 44%, swapper 4%, hal-service 1%; the hot pcs are all
+kernel IPC/scheduling (0xffd13170/80, 0xffd043xx, 0xffd066xx). `emu_run`
+reported **asleep=0 for all 4076 slices** — the system never idles, so this is a
+hard busy-wait timeout, not a `sleep_ms` chain and not a UDMA spin.
+
+It is a *firmware* timeout, not an emulator bug: the loop is waiting for a
+camera frame that our unmodelled SoC can never deliver. Any fix has to come
+from modelling the frame path, not from tuning the emulator.
+
+### 3. FIXED: the identity registers now answer (`Camera pid 2155, mid 78`)
+
+`src/bus/devices/udma_i2c.rs` + `Soc::i2c_exec` now walk the uDMA I2C command
+stream instead of ignoring it. Command word opcodes (top nibble, from
+bao1x-hal `I2cCmd::into()`): 0=START 1=WAIT_EVENT 2=STOP 4=RD_ACK 6=RD_NACK
+7=WRITE_BYTE(imm) 8=WRITE(from TX) 9=EOT A=WAIT C=REPEAT E=CONFIG. The first
+WRITE_BYTE after a START is `dev << 1 | read`; the next is the register pointer.
+RD_ACK/RD_NACK deposit a byte in the armed RX buffer, WRITE consumes one from
+the TX buffer.
+
+Gotcha that made this non-obvious: the driver arms RX **before** the command
+stream, and our `complete()` clears SADDR/SIZE on arm (drivers poll SADDR==0),
+so by the time the command stream lands the RX descriptor is gone. `complete()`
+now latches the descriptors aside for `i2c_exec`.
+
+Only **device 0x3C** (`GC2145_DEV`, baosec is GC2145 not OV2640, on
+`I2cChannel::Channel0` = 0x5010_9000) answers; every other address still leaves
+RX untouched exactly as before, so the accelerometer/PMIC paths are unchanged.
+The camera has a 256-byte register file seeded with PIDH/PIDL = 0x21/0x55 and
+I2C_ID = 0x78, and it remembers writes (init() does a read-modify-write of
+OUTPUT_FMT 0x84). KAT: `tests/camera_i2c.rs` (3 tests).
+
+**Golden moved, legitimately.** `boot_test 3000000000` md5
+`1550bd17ceb9d6815fa4df7372c06ca8` -> `20dea3a9d707e0f50b7e622a933a8fcb`. The
+only console difference in 485 lines is line 352:
+
+```
+- INFO:bao_video: Camera pid 0, mid 0     (services/bao-video/src/main.rs:355)
++ INFO:bao_video: Camera pid 2155, mid 78 (services/bao-video/src/main.rs:355)
+```
+
+(plus the trailing register dump, which is just where the 3e9th instruction
+lands). 0x2155/0x78 are exactly the values `read_id` documents.
+
+### 4. NEXT BLOCKER: the uDMA camera port at 0x5010_f000 does not exist
+
+With a camera that identifies, bao_video gets *no further*: still 3 retries,
+still `Couldn't start camera`, byte-for-byte the same instruction counts. The
+pid check is not the retry condition — the frame is.
+
+What is missing, precisely:
+
+- **0x5010_f000 `udma_camera` is not in the memory map at all** — not even a
+  stub, so reads return 0 and writes are dropped. Needs RX_SADDR/RX_SIZE/RX_CFG
+  plus CAM_CFG_GLOB (bit31 GLOB_EN, bit30 SOF_SYNC, bit7 FRAMESLICE_EN,
+  bits10:8 FORMAT), CAM_CFG_LL/UR/SIZE/FILTER, CAM_VSYNC_POLARITY.
+- **`capture_async()`** sets CFG_GLOB_EN then arms Rx with
+  `rx_buf_phys::<u16>()[..rows*cols]`, `CFG_EN | CFG_SIZE_16`.
+- **Frame buffer**: `CAM_IFRAM_ADDR` = IFRAM1 top minus 30 pages =
+  **0x5002_2000**, 30 pages = 122,880 B = 256x240 x u16 — exactly the sliced
+  frame. IFRAM1 is already a plain RAM region in our map, so DMA writes work.
+- **Completion IRQ**: irqarray8 (0xe001_6000 = `soc.irqarray[18]`) line 8
+  `EV_STATUS_CAM_RX`; bao_video enables it and its handler sends
+  `GfxOpcode::CamIrq` to itself. `IrqArray::set_line` already exists.
+- **Pixel order**: bao_video reads the fb as `&[u32]` and takes
+  `(u32src >> 8) & 0xff` and `(u32src >> 24) & 0xff` as the two luma samples,
+  i.e. bytes 1 and 3 of each little-endian word -> the byte order in IFRAM is
+  **UYVY**: luma goes in the odd byte offsets.
+
+Scoped estimate: the register block + DMA fill + IRQ wire is a small device
+file (~150-250 lines, on the scale of `udma_adc.rs`/`spim.rs`) and would end
+the retry loop and the reboot. Making `MiddleScan` actually *decode* needs a
+real QR bitmap in the luma plane — cheapest is a pre-rendered version-1 QR
+blitted at ~10 px/module, plus an `emu_set_camera_frame` ABI so web/main.js can
+push a canvas/webcam frame. Frame pacing should be tick-driven (~33 ms/frame),
+not instant, or the QR search loop will run unbounded. Deliberately NOT built
+here — it is a new subsystem, not a bug fix.

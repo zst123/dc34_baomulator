@@ -477,6 +477,9 @@ impl Soc {
             self.adc.cmd_size = 0;
         }
         for ch in 0..4 {
+            self.i2c_exec(ch, mem);
+        }
+        for ch in 0..4 {
             self.uart_exec(ch, mem);
         }
         self.sync();
@@ -819,6 +822,67 @@ impl Soc {
             // NB: TX/RX channels are only drained/filled by TX_DATA/RX_DATA/
             // FULL_DUPL words in the command stream, matching real uDMA
             // sequencing; arming a channel alone does not move data.
+        }
+    }
+
+    /// Walk a pending uDMA I2C command stream and drive the bus.
+    ///
+    /// Command word encoding (bao1x-hal `I2cCmd::into()`): the top nibble is
+    /// the opcode — 0=START, 1=WAIT_EVENT, 2=STOP, 4=RD_ACK, 6=RD_NACK,
+    /// 7=WRITE_BYTE(imm), 8=WRITE(from TX channel), 9=EOT, A=WAIT, C=REPEAT,
+    /// E=CONFIG(divider). The first WRITE_BYTE after a START is the address
+    /// byte (`dev << 1 | read`); the next one, on a write transaction, is the
+    /// register pointer.
+    fn i2c_exec(&mut self, ch: usize, mem: &mut Vec<MemRegion>) {
+        let Some((cbase, csize, rbase, rsize, tbase, tsize)) = self.i2c[ch].take_pending() else {
+            return;
+        };
+        let (mut dev, mut reg) = (0u8, 0u8);
+        // false = the next WRITE_BYTE is the address byte (`dev << 1 | read`),
+        // true = it is the register pointer. A (repeated) START resets it.
+        let mut addressed = false;
+        let (mut rx_pos, mut tx_pos) = (0u32, 0u32);
+        // bao1x-hal's cmd buffer is MAX_I2C_CMDLEN = 512 words; bound the walk
+        // so a bogus SIZE can never spin the model
+        let csize = csize.min(512 * 4);
+        let mut i = 0u32;
+        while i + 4 <= csize {
+            let word = mem_r32(mem, cbase.wrapping_add(i));
+            i += 4;
+            match word >> 28 {
+                0x0 => addressed = false, // START (also repeated start)
+                0x7 => {
+                    let b = (word & 0xff) as u8;
+                    if !addressed {
+                        dev = b >> 1;
+                        addressed = true;
+                    } else {
+                        reg = b;
+                    }
+                }
+                0x8 => {
+                    // WRITE: one byte pulled from the TX channel
+                    if tx_pos < tsize {
+                        let v = mem_r8(mem, tbase.wrapping_add(tx_pos));
+                        tx_pos += 1;
+                        self.i2c[ch].dev_write(dev, reg, v);
+                        reg = reg.wrapping_add(1);
+                    }
+                }
+                0x4 | 0x6 => {
+                    // RD_ACK / RD_NACK: one byte pushed into the RX channel
+                    if rx_pos < rsize {
+                        if let Some(v) = self.i2c[ch].dev_read(dev, reg) {
+                            let a = rbase.wrapping_add(rx_pos);
+                            self.dma_note(a);
+                            mem_w8(mem, a, v);
+                        }
+                        rx_pos += 1;
+                        reg = reg.wrapping_add(1);
+                    }
+                }
+                _ => {} // STOP / CONFIG / WAIT / REPEAT / EOT: no bus data
+            }
         }
     }
 
