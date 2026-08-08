@@ -1009,38 +1009,27 @@ impl Cpu {
                             }
                         }
                     }
-                    n if n & 0x1f == 0x11 || n & 0x1f == 0x13 || n & 0x1f == 0x15 || n & 0x1f == 0x17 => {
-                        // Zkn scalar AES (VexRiscv AesZknPlugin): aes32esi/esmi/dsi/dsmi
-                        // Encoding "SS10DM1 rs2 rs1 000 rd 0110011": byte select SS is in
-                        // funct7[6:5] (instr[31:30]), D=instr[27] decrypt, M=instr[26] middle
-                        // round; rs2 is a REAL source register. Semantics:
-                        //   rd = rs1 ^ transform(rs2.byte[bs])   (NOT the ratified-spec form)
+                    // Zkn scalar AES (VexRiscv AesZknPlugin): aes32esi/esmi/dsi/dsmi.
+                    // Encoding "SS10DM1 rs2 rs1 000 rd 0110011": byte select SS is in
+                    // funct7[6:5] (instr[31:30]), D=instr[27] decrypt, M=instr[26] middle
+                    // round; rs2 is a REAL source register. Semantics:
+                    //   rd = rs1 ^ transform(rs2.byte[bs])   (NOT the ratified-spec form)
+                    // funct7 bits 4,3,0 are the fixed "10...1" pattern, so
+                    // `f7 & 0x19 == 0x11` recognises all twelve encodings at once.
+                    n if n & 0x19 == 0x11 => {
                         if f3 != 0 {
                             return Err(Trap::ex(EX_ILLEGAL, instr));
                         }
                         let shamt = ((f7 >> 5) & 3) * 8;
-                        let byte = (b >> shamt) & 0xff;
-                        let decrypt = f7 & 0x4 != 0;
-                        let sb = if decrypt { AES_SBOX_INV[byte as usize] } else { AES_SBOX[byte as usize] } as u32;
-                        let t = if f7 & 0x2 == 0 {
-                            // *si: SBox byte only, placed at byte position
-                            sb << shamt
-                        } else {
-                            // *smi: SBox byte through MixColumns row, rotated
-                            let m = if decrypt {
-                                let (b, d, n, e) = (
-                                    aes_gf_mul(sb, 0x0b),
-                                    aes_gf_mul(sb, 0x0d),
-                                    aes_gf_mul(sb, 0x09),
-                                    aes_gf_mul(sb, 0x0e),
-                                );
-                                b << 24 | d << 16 | n << 8 | e
-                            } else {
-                                let x = aes_xtime(sb);
-                                let y = x ^ sb;
-                                y << 24 | sb << 16 | sb << 8 | x
-                            };
-                            m.rotate_left(shamt)
+                        let byte = ((b >> shamt) & 0xff) as usize;
+                        // *si: SBox byte only, placed at byte position.
+                        // *smi: SBox byte through the MixColumns row, rotated into place
+                        // (the row word is a pure function of the input byte: tabled).
+                        let t = match f7 & 0x6 {
+                            0x0 => (AES_SBOX[byte] as u32) << shamt,
+                            0x2 => AES_ENC_MC[byte].rotate_left(shamt),
+                            0x4 => (AES_SBOX_INV[byte] as u32) << shamt,
+                            _ => AES_DEC_MC[byte].rotate_left(shamt),
                         };
                         a ^ t
                     }
@@ -1217,11 +1206,11 @@ fn ext(c: char) -> u32 {
 
 // ---- Zkn AES helpers ----
 #[inline]
-fn aes_xtime(x: u32) -> u32 {
+const fn aes_xtime(x: u32) -> u32 {
     (x << 1 & 0xff) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
 }
 
-fn aes_gf_mul(mut a: u32, mut b: u32) -> u32 {
+const fn aes_gf_mul(mut a: u32, mut b: u32) -> u32 {
     let mut r = 0;
     while b != 0 {
         if b & 1 != 0 {
@@ -1232,6 +1221,36 @@ fn aes_gf_mul(mut a: u32, mut b: u32) -> u32 {
     }
     r
 }
+
+/// MixColumns row word for the aes32esmi transform, indexed by the raw input
+/// byte (SBox applied inside). Rotated by 8*bs at execute time.
+static AES_ENC_MC: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let sb = AES_SBOX[i] as u32;
+        let x = aes_xtime(sb);
+        let y = x ^ sb;
+        t[i] = y << 24 | sb << 16 | sb << 8 | x;
+        i += 1;
+    }
+    t
+};
+
+/// InvMixColumns row word for aes32dsmi, indexed by the raw input byte.
+static AES_DEC_MC: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let sb = AES_SBOX_INV[i] as u32;
+        t[i] = aes_gf_mul(sb, 0x0b) << 24
+            | aes_gf_mul(sb, 0x0d) << 16
+            | aes_gf_mul(sb, 0x09) << 8
+            | aes_gf_mul(sb, 0x0e);
+        i += 1;
+    }
+    t
+};
 
 static AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
