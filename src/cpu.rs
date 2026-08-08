@@ -294,6 +294,13 @@ impl Cpu {
     /// Translate `vaddr`. As a side effect `self.xl_region` / `self.xl_roff`
     /// describe the host backing store of the page (`NO_REGION` = device
     /// aperture, use the `*_phys` routing).
+    ///
+    /// Inlined into `load`/`store`/`fetch16_slow`/`fetch_page` on purpose: the
+    /// overwhelming majority of calls are answered by the TLB or the bare-mode
+    /// page cache, and as one out-of-line function every one of them paid a
+    /// call plus a prologue and epilogue that exist only for the walk. The walk
+    /// itself stays out of line.
+    #[inline(always)]
     fn translate(
         &mut self,
         mach: &mut Machine,
@@ -338,7 +345,23 @@ impl Cpu {
                 return Err(self.page_fault(acc, vaddr));
             }
         }
-        // page table walk
+        self.translate_walk(mach, vaddr, acc, satp, sum, mxr)
+    }
+
+    /// TLB-miss half of `translate`: the Sv32 page walk, the A/D update and the
+    /// TLB fill. Out of line so the fast path stays small enough to inline.
+    #[inline(never)]
+    fn translate_walk(
+        &mut self,
+        mach: &mut Machine,
+        vaddr: u32,
+        acc: u8,
+        satp: u32,
+        sum: bool,
+        mxr: bool,
+    ) -> Result<u32, Trap> {
+        let vpn = vaddr >> 12;
+        let idx = (vpn as usize) & (TLB_SIZE - 1);
         let a = (satp & 0x3ff_ffff) << 12;
         let vpn1 = (vaddr >> 22) & 0x3ff;
         let vpn0 = (vaddr >> 12) & 0x3ff;
