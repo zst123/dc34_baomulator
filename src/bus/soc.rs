@@ -529,6 +529,16 @@ impl Soc {
         self.pend_calls += 1;
     }
 
+    /// `tick` folded over `calls` instructions at once. Identical to `calls`
+    /// separate `tick(ns/calls)` calls as long as nothing observes device state
+    /// in between, which the CPU guarantees by flushing before every op that
+    /// can reach the bus.
+    #[inline]
+    pub fn tick_n(&mut self, ns: u64, calls: u64) {
+        self.pend_ns += ns;
+        self.pend_calls += calls;
+    }
+
     /// Flush deferred time into the peripherals and re-propagate the
     /// cross-device wires.
     ///

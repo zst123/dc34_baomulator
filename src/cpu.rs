@@ -163,7 +163,11 @@ impl Blocks {
 }
 
 pub struct Cpu {
-    pub x: [u32; 32],
+    /// Integer register file. **33 entries**: the decoder rewrites a
+    /// destination of `x0` to index 32, a scratch slot nothing ever reads, so
+    /// the hot path drops the "re-zero x0 after every instruction" store.
+    /// `x[0]` therefore stays 0 forever and sources need no special case.
+    pub x: [u32; 33],
     pub pc: u32,
     pub csr: [u32; 4096],
     pub prv: u8,
@@ -202,7 +206,7 @@ pub struct Cpu {
 impl Cpu {
     pub fn new(reset_pc: u32) -> Cpu {
         let mut cpu = Cpu {
-            x: [0; 32],
+            x: [0; 33],
             pc: reset_pc,
             csr: [0; 4096],
             prv: PRV_M,
@@ -429,7 +433,7 @@ impl Cpu {
             self.trap_log.push((self.pc, cause, tval));
         }
         if self.trap_regs.is_none() {
-            self.trap_regs = Some(self.x);
+            self.trap_regs = Some(self.x[..32].try_into().unwrap());
         }
         let is_irq = cause & IRQ_BIT != 0;
         let deleg = if is_irq { self.csr[CSR_MIDELEG] } else { self.csr[CSR_MEDELEG] };
@@ -469,8 +473,12 @@ impl Cpu {
     fn check_interrupts(&mut self, mip_ext: u32) -> bool {
         // merge device-driven bits into mip
         let hw = (1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_M_SOFT) | (1 << IRQ_S_EXT);
-        self.csr[CSR_MIP] = (self.csr[CSR_MIP] & !hw) | (mip_ext & hw);
-        let pending = self.csr[CSR_MIP] & self.csr[CSR_MIE];
+        let old = self.csr[CSR_MIP];
+        let mip = (old & !hw) | (mip_ext & hw);
+        if mip != old {
+            self.csr[CSR_MIP] = mip;
+        }
+        let pending = mip & self.csr[CSR_MIE];
         if pending == 0 {
             return false;
         }
@@ -695,7 +703,6 @@ impl Cpu {
             self.pc = pc;
             self.trap(t.cause, t.tval);
         }
-        self.x[0] = 0;
         self.instret += 1;
     }
 
@@ -854,10 +861,22 @@ impl Cpu {
                 }
             };
             asleep = 0;
+            let gen = mach.code_gen;
             let end = start + cnt;
             let mut i = start;
+            // Device time owed for instructions already retired in this block.
+            // Handing it over in one lump is exact as long as nothing observes
+            // device state in between, so the batch is flushed before every op
+            // that can reach the bus or read a device-backed CSR (everything
+            // from `K_MEM_FIRST` up) and on every exit from the block.
+            let mut pend = 0u64;
             while i < end && n < budget {
                 let op = self.blocks.ops[i as usize];
+                let mem = op.kind >= dec::K_MEM_FIRST;
+                if mem && pend != 0 {
+                    mach.tick_n(ns * pend, pend);
+                    pend = 0;
+                }
                 if self.pc_ring_on {
                     self.note_pc(pc);
                 }
@@ -867,16 +886,27 @@ impl Cpu {
                     self.pc = pc;
                     self.trap(t.cause, t.tval);
                 }
-                self.x[0] = 0;
                 self.instret += 1;
                 n += 1;
-                mach.tick(ns);
+                pend += 1;
                 // taken branch, jump or trap: leave the block and re-evaluate
                 if self.pc != npc {
+                    mach.tick_n(ns * pend, pend);
+                    continue 'outer;
+                }
+                // This store (or the DMA it kicked off) may have rewritten the
+                // code we are in the middle of executing. Bailing out re-looks
+                // up the block, which the generation bump has already
+                // invalidated, so the rest is decoded from the new bytes.
+                if mem && mach.code_gen != gen {
+                    mach.tick_n(ns * pend, pend);
                     continue 'outer;
                 }
                 pc = npc;
                 i += 1;
+            }
+            if pend != 0 {
+                mach.tick_n(ns * pend, pend);
             }
         }
         (n, asleep)
@@ -893,7 +923,7 @@ impl Cpu {
             mach.cur_pc = pc;
             mach.satp = self.csr[CSR_SATP];
         }
-        let rd = (op.rd & 31) as usize;
+        let rd = (op.rd & 63) as usize; // 32 = the x0-discard slot
         let rs1 = op.rs1 as usize;
         let rs2 = op.rs2 as usize;
         let imm = op.imm as u32;
@@ -1149,7 +1179,7 @@ impl Cpu {
                 let raw = ((addr as u32) << 20)
                     | ((op.rs1 as u32) << 15)
                     | (f3 << 12)
-                    | ((rd as u32) << 7)
+                    | (((rd as u32) & 31) << 7)
                     | 0x73;
                 if !custom_irq && ((addr >> 8) & 3) > self.prv as usize {
                     return Err(Trap::ex(EX_ILLEGAL, raw));
@@ -1171,7 +1201,7 @@ impl Cpu {
                     };
                     self.csr_write(addr, v);
                 }
-                if rd != 0 {
+                if rd != 32 {
                     self.x[rd] = old;
                 }
             }

@@ -13,7 +13,8 @@
 #[derive(Clone, Copy)]
 pub struct Op {
     pub kind: u8,
-    /// bits 0..4 = `rd`; bit 7 set when the instruction is 4 bytes wide.
+    /// bits 0..5 = `rd` (32 = the x0-discard slot, see [`rdx`]); bit 7 set when
+    /// the instruction is 4 bytes wide.
     pub rd: u8,
     pub rs1: u8,
     /// second source register, or `funct3` for [`K_CSR`].
@@ -26,6 +27,18 @@ impl Op {
     #[inline]
     pub fn width(self) -> u32 {
         2 + ((self.rd >> 6) & 2) as u32
+    }
+}
+
+/// Rewrite a *destination* of `x0` to the register file's discard slot 32, so
+/// the executor never has to re-zero `x0` after a write. Source registers are
+/// never remapped — `x[0]` stays 0 for them.
+#[inline]
+fn rdx(r: u32) -> u8 {
+    if r == 0 {
+        32
+    } else {
+        r as u8
     }
 }
 
@@ -134,7 +147,7 @@ fn ill16(cu: u32) -> Op {
 /// Decode a 32-bit instruction word.
 pub fn decode32(instr: u32) -> Op {
     let opcode = instr & 0x7f;
-    let rd = (((instr >> 7) & 31) as u8) | W4;
+    let rd = rdx((instr >> 7) & 31) | W4;
     let f3 = (instr >> 12) & 7;
     let rs1 = ((instr >> 15) & 31) as u8;
     let rs2 = ((instr >> 20) & 31) as u8;
@@ -360,13 +373,13 @@ pub fn decode16(cu: u32) -> Op {
             // c.addi / c.nop
             let rd = ((cu >> 7) & 31) as u8;
             let imm = sext(((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20), 6);
-            mk(K_ADDI, rd, rd, 0, imm)
+            mk(K_ADDI, rdx(rd as u32), rd, 0, imm)
         }
         (1, 1) => mk(K_JAL, 1, 0, 0, cj_imm(cu)), // c.jal (RV32)
         (1, 2) => {
             // c.li -> addi rd, x0, imm
-            let rd = ((cu >> 7) & 31) as u8;
-            mk(K_ADDI, rd, 0, 0, sext(((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20), 6))
+            let rd = ((cu >> 7) & 31) as u32;
+            mk(K_ADDI, rdx(rd), 0, 0, sext(((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20), 6))
         }
         (1, 3) => {
             let rd = ((cu >> 7) & 31) as u8;
@@ -419,7 +432,7 @@ pub fn decode16(cu: u32) -> Op {
                 }
             }
         }
-        (1, 5) => mk(K_JAL, 0, 0, 0, cj_imm(cu)), // c.j
+        (1, 5) => mk(K_JAL, 32, 0, 0, cj_imm(cu)), // c.j
         (1, 6) | (1, 7) => {
             // c.beqz / c.bnez
             let imm = sext(
@@ -435,7 +448,7 @@ pub fn decode16(cu: u32) -> Op {
         (2, 0) => {
             // c.slli
             let rd = ((cu >> 7) & 31) as u8;
-            mk(K_SLLI, rd, rd, 0, (((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20)) as i32)
+            mk(K_SLLI, rdx(rd as u32), rd, 0, (((cu >> 2) & 0x1f) | ((cu >> 7) & 0x20)) as i32)
         }
         (2, 2) => {
             // c.lwsp
@@ -450,7 +463,7 @@ pub fn decode16(cu: u32) -> Op {
             let rs2 = ((cu >> 2) & 31) as u8;
             let rd = ((cu >> 7) & 31) as u8;
             match (cu >> 12 & 1, rd == 0, rs2 == 0) {
-                (0, false, true) => mk(K_JALR, 0, rd, 0, 0), // c.jr
+                (0, false, true) => mk(K_JALR, 32, rd, 0, 0), // c.jr
                 (0, false, false) => mk(K_ADDI, rd, rs2, 0, 0), // c.mv
                 (1, true, true) => mk(K_EBREAK, 0, 0, 0, 0), // c.ebreak
                 (1, false, true) => mk(K_JALR, 1, rd, 0, 0), // c.jalr

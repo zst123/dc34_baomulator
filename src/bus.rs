@@ -356,6 +356,15 @@ impl Machine {
         self.soc.tick(ns);
     }
 
+    /// `tick` for `calls` instructions at once (`ns` is the total). See
+    /// `Soc::tick_n` — only safe where nothing observed device state in
+    /// between, which is exactly what the CPU's block runner guarantees.
+    #[inline]
+    pub fn tick_n(&mut self, ns: u64, calls: u64) {
+        self.time_ns += ns;
+        self.soc.tick_n(ns, calls);
+    }
+
     /// Force the peripherals to catch up with the virtual clock. Only needed
     /// before inspecting device state through something other than an MMIO
     /// access or `irq_pending` (both of which settle themselves).
