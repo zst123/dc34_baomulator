@@ -1713,3 +1713,140 @@ method and the rep count.
 - Block linking (remembering the successor of a block that ends in a direct
   jump) saves the `fetch_page` + table probe, worth maybe 5%; the interrupt
   check would still have to run at the boundary for exactness.
+
+## 2026-08-08 — EXACT INTERRUPT-SAMPLING MEMO (agent-IRQ)
+
+**Landed 1.084x on the golden 3e9 workload** (paired-concurrent user CPU, 3
+reps: 1.094 / 1.083 / 1.084), golden-identical — the benchmark itself printed
+md5 `1550bd17ceb9d6815fa4df7372c06ca8` for *both* variants on every rep.
+
+**More important than the number: the handover that produced this lane was
+wrong, and the correction is measured.** The previous entry said "Tier B's
+1.85x comes almost entirely from calling `mip_ext()` -> `Soc::irq_pending()` ->
+`settle()` 64x less often". It does not. Making that call ~free recovers about
+a twentieth of it. The rest is **the guest running different code on a shifted
+timeline** — an artifact of the measurement, not headroom.
+
+### The evidence, so nobody re-runs the wide-cadence experiment
+
+Re-measured on today's tree (paired concurrent, user CPU, 1e9, 4 reps),
+cadence 64 -> 4096 is **1.44-1.62x**, so the "headroom" looked real. Then, with
+the exact memo in place, cadence 64 -> 4096 *still* measured **1.34-1.48x**.
+Whatever that win is, it is not the cost of sampling.
+
+`BAOSTATS=1` at 1e9 says what it actually is:
+
+| | blocks | builds | code_inval | irq recomputes |
+|---|---|---|---|---|
+| cadence 64, master | 79.99 M | 694 k | 1608 | — |
+| cadence 64, this work | 72.58 M | 197 k | 1600 | 684 k of 15.6 M samples |
+| cadence 4096, this work | 49.32 M | 77 k | 890 | 15.9 k of 244 k samples |
+
+With block *resumption* landed (below), a sampling window no longer truncates
+blocks at all — cadence 4096 resumes only 154 k times in 1e9 instructions, so
+the block-entry counts are now measuring the same thing. They still differ by
+**23 M entries per 1e9 instructions** (13.8 vs 20.3 instructions per entry), and
+`code_inval` still differs 1600 vs 890. Block length and code-invalidation rate
+are properties of *the guest's own control flow*: at a 4096-instruction window
+the guest takes its device interrupts much later, spends proportionally less
+time in short-block handler/scheduler code, and demand-pages less. It is
+executing cheaper instructions, not the same instructions faster.
+
+**So `BAOFAST` / Tier B is not an upper bound on any exact optimisation.** Treat
+a "speedup" from widening the window as a workload change until proven
+otherwise; the honest ceiling for this lane was ~5-9%, and that is what landed.
+
+### What landed
+
+- **`Soc::irq_pending` is memoized, exactly.** `irq_cache` + `irq_dirty` +
+  `irq_deadline`. A sample that hits the memo skips both the `settle` (five
+  device ticks and the cross-device `sync`) and the 20-IRQARRAY scan, which is
+  what made the cadence expensive: it touched a cache line in nearly every
+  peripheral 47 M times over the boot. **96.9 % of samples hit** (1.44 M
+  recomputes out of ~46.9 M at 3e9).
+
+  Exactness rests on enumerating what can move the aggregate:
+  * any access through the SoC's bus entry points, and host-side injection —
+    `read8/16/32`, `write8/16/32`, `owc_read/write`, `load_bytes` all call
+    `irq_invalidate`, and so do `emu_set_button` / `emu_set_pin`, which reach
+    around the bus into the device models;
+  * the passage of time — and of everything `settle` advances, only TICKTIMER
+    (ms alarm) and TIMER0 (countdown) have an interrupt output at all, and both
+    can only ever *set* their pending bit. SUSRES and D11CTIME move counters
+    only, BIO has no interrupt output, MAILBOX's `tick` is empty, and the
+    `sync` wires (DKPC edge -> AO_SYSCTRL -> IRQARRAY2 line 14, IOX -> OLED,
+    SPIM chip-selects) are driven by MMIO and host input, never by time. So
+    those two devices each report `irq_change_dt()` — the earliest further
+    nanosecond at which their own line could move — and the memo is valid until
+    the earlier of the two.
+
+  Skipping the `settle` with the recompute is exact for the same reason
+  batching `tick` is: nothing observes device state in between, and every
+  observation point settles first.
+
+- **`Cpu::run_slice` resumes inside a cut block** (`resume_pc/_i/_end/_gen`).
+  A 64-instruction sampling window ends mid-block far more often than not, and
+  the old code then looked the block up *by the physical address of its middle*,
+  missed, and **built a second block covering the tail**. Suffix blocks were
+  3.5x the block builds (694 k -> 197 k per 1e9) and 7.4 M extra block entries.
+  Pure caching, no state change; guarded by `pc`, `code_gen`, and cleared in
+  `flush_tlb` (the saved position is keyed on a *virtual* pc, so it only means
+  anything while the mapping that produced it stands). Worth ~1.7 % on its own.
+
+### Tests that discriminate (all confirmed to fail when their guard is broken)
+
+`tests/irq_memo.rs` drives two identical `Machine`s through the same script,
+one sampling through the memo and one calling `irq_invalidate()` first — which
+defeats the memo and is therefore the un-memoized reference — and asserts they
+never disagree, sample for sample.
+
+* `ticktimer_alarm_not_missed`, `ticktimer_alarm_rearmed_mid_flight`,
+  `timer0_countdown_not_missed`: fail with the deadline slipped by 100 us; the
+  re-arming one catches a **1 ns** slip. (A slip smaller than one sampling
+  window is genuinely unobservable, which is why the other two do not.)
+* `keypress_wakes_through_memo`: the wake-on-keypress case. Idles 1000 samples
+  so the memo settles into "nothing can change", then injects the press the way
+  `emu_set_button` does. Fails outright if `irq_invalidate` is a no-op.
+* `ev_pending_clear_visible_through_memo`: a memo refreshed only on the rising
+  edge would keep reporting a dead interrupt.
+* `tests/button_irq.rs` now drives IRQARRAY2/AO_SYSCTRL/DKPC **through the bus**
+  instead of poking the device models, which is both more faithful to what the
+  driver does and self-invalidating; the two remaining direct `key_event` calls
+  carry an explicit `irq_invalidate()` with a comment, mirroring the API.
+* `cpu_smoke::run_slice_resumes_mid_block_exactly` chops the same program at
+  every window from 1 to 17 instructions and compares pc/instret/registers and
+  the virtual clock against a plain `step` loop. Fails on a one-off resume
+  index.
+
+### Measurement
+
+Two methods, because the box drifts >2x within a rep:
+
+* **paired concurrent, user CPU** (the right method here — the two variants'
+  working sets are within a few hundred bytes of each other):
+  3e9, 3 reps: **1.094 / 1.083 / 1.084**. 1e9, 8 reps: median **1.047**
+  (1.029-1.054, unusually tight).
+* **alternating, user CPU**, 1e9, 6 reps: per-rep deltas +1.05/+0.07/+1.07/
+  +1.01/+1.11 s on ~12 s, i.e. ~1.09x. Its *min-per-variant* statistic says
+  0.88x, purely because rep 1's base run landed in a fast host window — a live
+  demonstration of the pathology already recorded two entries above. Do not use
+  min-of-alternating on this box.
+
+The ratio is larger at 3e9 (1.084) than at 1e9 (1.047), which fits the
+mechanism: later in the boot the working set is bigger, so *not* touching a
+cache line in 25 peripherals every 64 instructions is worth more.
+
+### Tried, or considered and costed out
+
+- **Widening the sampling window exactly** (run past a 64-boundary whenever the
+  memo proves `mip_ext` cannot have changed) is possible — the memo already
+  gives the stability predicate, and the slice is 64-aligned so a clamp to
+  `(n + 63) & !63` would keep the sampling instants identical. It was **not**
+  built: after the memo, the residual per-sample overhead is the `emu_run`
+  iteration, `mip_ext`'s two CSR loads, the `run_slice` call and one `'outer`
+  iteration — order 10-20 ns of a ~35 ns saving already taken, so ~1-2 % — and
+  buying it needs a stability test on every bus-touching op (24 % of
+  instructions). It would very likely cost more than it returns.
+- The `stat_blocks` counter no longer counts a resumption as a block entry, so
+  "instructions per block entry" now means what it says. Comparisons with the
+  12.6 figure in the previous entry are apples-to-oranges.
