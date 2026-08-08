@@ -183,10 +183,20 @@ impl Machine {
         soc.write32(addr, val, regions);
     }
 
-    /// Advance the virtual clock and all devices.
+    /// Advance the virtual clock and all devices. The wall clock is exact per
+    /// call; the peripherals absorb the time lazily (see `Soc::tick`).
+    #[inline]
     pub fn tick(&mut self, ns: u64) {
         self.time_ns += ns;
         self.soc.tick(ns);
+    }
+
+    /// Force the peripherals to catch up with the virtual clock. Only needed
+    /// before inspecting device state through something other than an MMIO
+    /// access or `irq_pending` (both of which settle themselves).
+    #[inline]
+    pub fn settle(&mut self) {
+        self.soc.settle();
     }
 
     /// Aggregate pending bits for the custom 0xDC0 CSR.
