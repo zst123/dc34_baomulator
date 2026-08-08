@@ -6,6 +6,8 @@ fn main() {
     let watch_str = std::env::args().nth(2).unwrap_or_default();
     let max: u64 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(20_000_000);
     let mut e = baomulator::emu_new();
+    // pc ring is off by default (per-instruction cost); this bin reads it
+    baomulator::emu_pc_ring_enable(e, true);
     let fw = [
         (0x6006_0000u32, "web/fw/loader.0.bin"),
         (0x6009_fd00, "web/fw/xous.0.bin"),

@@ -4,6 +4,8 @@ fn main() {
     let bp = u32::from_str_radix(std::env::args().nth(1).unwrap().trim_start_matches("0x"), 16).unwrap();
     let n: u32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(300);
     let mut e = baomulator::emu_new();
+    // pc ring is off by default (per-instruction cost); this bin reads it
+    baomulator::emu_pc_ring_enable(e, true);
     let fw = [
         (0x6006_0000u32, "web/fw/loader.0.bin"),
         (0x6009_fd00, "web/fw/xous.0.bin"),

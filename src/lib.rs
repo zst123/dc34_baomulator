@@ -346,6 +346,15 @@ pub extern "C" fn emu_trap_reg(e: *mut Emulator, idx: u32) -> u32 {
     }
 }
 
+/// Enable/disable recording every pc into the debug pc ring. OFF by default:
+/// the ring costs a store into a 16 KiB buffer on every instruction. Debug
+/// bins that call `emu_pc_ring` must enable it first, otherwise they read a
+/// ring that was never written.
+#[no_mangle]
+pub extern "C" fn emu_pc_ring_enable(e: *mut Emulator, on: bool) {
+    unsafe { &mut *e }.cpu.pc_ring_on = on;
+}
+
 #[no_mangle]
 pub extern "C" fn emu_pc_ring(e: *mut Emulator, idx: u32) -> u32 {
     let cpu = &unsafe { &*e }.cpu;

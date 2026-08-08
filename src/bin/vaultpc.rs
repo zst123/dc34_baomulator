@@ -7,6 +7,8 @@ fn main() {
         .map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap())
         .unwrap_or(0xffd1_2dd0);
     let e = baomulator::emu_new();
+    // pc ring is off by default (per-instruction cost); this bin reads it
+    baomulator::emu_pc_ring_enable(e, true);
     for (addr, path) in [
         (0x6006_0000u32, "web/fw/loader.0.bin"),
         (0x6009_fd00, "web/fw/xous.0.bin"),

@@ -131,6 +131,8 @@ pub struct Cpu {
     pub last_wfi_pc: u32,
     pub pc_ring: [u32; 4096],
     pub pc_ring_pos: usize,
+    /// debug: record every pc into `pc_ring` (see `step`). Off by default.
+    pub pc_ring_on: bool,
     tlb_i: [TlbEntry; TLB_SIZE],
     tlb_d: [TlbEntry; TLB_SIZE],
     /// Instruction-fetch page cache. Valid only while (vpn, satp, prv) all
@@ -165,6 +167,7 @@ impl Cpu {
             last_wfi_pc: 0,
             pc_ring: [0; 4096],
             pc_ring_pos: 0,
+            pc_ring_on: false,
             tlb_i: [TlbEntry::default(); TLB_SIZE],
             tlb_d: [TlbEntry::default(); TLB_SIZE],
             fc_valid: false,
@@ -574,8 +577,16 @@ impl Cpu {
             return;
         }
         let pc0 = self.pc;
-        self.pc_ring[self.pc_ring_pos & 4095] = pc0;
-        self.pc_ring_pos = self.pc_ring_pos.wrapping_add(1);
+        // The pc ring is debug-only instrumentation: a 4-byte store into a
+        // 16 KiB circular buffer on EVERY instruction, which churns a third of
+        // L1d every 4096 instructions for a view nothing but the debug bins
+        // read. Off by default; `emu_pc_ring_enable` turns it on (the bins that
+        // call `emu_pc_ring` do so themselves). The predicted-false branch is
+        // far cheaper than the store it guards.
+        if self.pc_ring_on {
+            self.pc_ring[self.pc_ring_pos & 4095] = pc0;
+            self.pc_ring_pos = self.pc_ring_pos.wrapping_add(1);
+        }
         mach.cur_pc = pc0;
         mach.satp = self.csr[CSR_SATP];
         // fast path: whole instruction word from the cached fetch page
