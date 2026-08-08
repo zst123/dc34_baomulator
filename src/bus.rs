@@ -13,8 +13,17 @@ pub struct MemRegion {
     pub writable: bool,
 }
 
+/// 64 KiB granularity of the physical-address → region index table.
+const RIDX_SHIFT: u32 = 16;
+const RIDX_LEN: usize = 1 << (32 - RIDX_SHIFT);
+const RIDX_NONE: u8 = 0xff;
+
 pub struct Machine {
     pub regions: Vec<MemRegion>,
+    /// addr>>16 → index into `regions` (RIDX_NONE = no region). Regions are
+    /// 64 KiB-aligned but not always a multiple of 64 KiB long, so a hit here
+    /// is only a *candidate*: the offset is still range-checked.
+    region_idx: Vec<u8>,
     pub soc: Soc,
     /// virtual clock in nanoseconds since reset
     pub time_ns: u64,
@@ -31,6 +40,7 @@ impl Machine {
     pub fn new() -> Machine {
         let mut mach = Machine {
             regions: Vec::new(),
+            region_idx: vec![RIDX_NONE; RIDX_LEN],
             soc: Soc::new(),
             time_ns: 0,
             cur_pc: 0,
@@ -50,7 +60,89 @@ impl Machine {
     }
 
     pub fn add_region(&mut self, base: u32, size: usize, writable: bool) {
+        let idx = self.regions.len();
+        assert!(idx < RIDX_NONE as usize, "too many memory regions");
         self.regions.push(MemRegion { base, data: vec![0u8; size], writable });
+        // index every 64 KiB block the region touches
+        let first = (base >> RIDX_SHIFT) as usize;
+        let last = (base.wrapping_add(size.saturating_sub(1) as u32) >> RIDX_SHIFT) as usize;
+        for b in first..=last.min(RIDX_LEN - 1) {
+            debug_assert!(
+                self.region_idx[b] == RIDX_NONE,
+                "memory regions must not share a 64 KiB index block"
+            );
+            self.region_idx[b] = idx as u8;
+        }
+    }
+
+    /// Index of the region containing `addr`, if any. O(1).
+    #[inline]
+    fn region_of(&self, addr: u32) -> Option<usize> {
+        let i = self.region_idx[(addr >> RIDX_SHIFT) as usize];
+        if i == RIDX_NONE {
+            return None;
+        }
+        let r = &self.regions[i as usize];
+        if addr.wrapping_sub(r.base) < r.data.len() as u32 {
+            Some(i as usize)
+        } else {
+            None
+        }
+    }
+
+    /// For the CPU's fetch/load fast paths: if `pa`'s 4 KiB page lies wholly
+    /// inside a plain memory region, return (region index, byte offset of the
+    /// page base within that region). `None` means the access must go through
+    /// the normal `*_phys` routing (device aperture, XIP flash, OWC window).
+    #[inline]
+    pub(crate) fn page_slice(&self, pa: u32) -> Option<(u32, u32)> {
+        // the one-way-counter window shadows part of RERAM: those addresses
+        // must keep going through the device path, never the raw bytes.
+        if (pa & !0xfff).wrapping_sub(soc::ONEWAY_BASE & !0xfff) < 0x1000 + 256 * soc::ONEWAY_STRIDE
+        {
+            return None;
+        }
+        let i = self.region_of(pa)?;
+        let r = &self.regions[i];
+        let off = (pa & !0xfff).wrapping_sub(r.base);
+        if (off as usize) + 0x1000 <= r.data.len() {
+            Some((i as u32, off))
+        } else {
+            None
+        }
+    }
+
+    /// Raw byte access for the fetch/load fast paths (indices come from
+    /// `page_slice`, so they are always in range).
+    #[inline]
+    pub(crate) fn region_bytes(&self, idx: u32) -> &[u8] {
+        &self.regions[idx as usize].data
+    }
+
+    /// Store fast path for a page already resolved by `page_slice`. Returns
+    /// false when the access must go through `write*_phys` instead: debug
+    /// watchpoints are armed, or the RRC write-command filter may apply.
+    #[inline]
+    pub(crate) fn write_region(&mut self, idx: u32, off: u32, size: u8, val: u32, pa: u32) -> bool {
+        if self.watch_addr != 0 || self.watch_hi > self.watch_lo {
+            return false;
+        }
+        // RRC write-protocol filter (see write32_phys); only 32-bit stores to
+        // the RERAM array can be command words.
+        if size == 4 && (val == 0x5200 || val == 0x9528) && (0x6000_0000..0x6040_0000).contains(&pa)
+        {
+            return false;
+        }
+        let r = &mut self.regions[idx as usize];
+        if r.writable {
+            let o = off as usize;
+            match size {
+                1 => r.data[o] = val as u8,
+                2 => r.data[o..o + 2].copy_from_slice(&(val as u16).to_le_bytes()),
+                _ => r.data[o..o + 4].copy_from_slice(&val.to_le_bytes()),
+            }
+        }
+        true
     }
 
     /// Load raw bytes into a memory region at an absolute physical address.
@@ -67,20 +159,16 @@ impl Machine {
     }
 
     fn region(&self, addr: u32) -> Option<&MemRegion> {
-        self.regions
-            .iter()
-            .find(|r| addr >= r.base && (addr - r.base) < r.data.len() as u32)
+        self.region_of(addr).map(|i| &self.regions[i])
     }
 
     fn region_mut(&mut self, addr: u32) -> Option<&mut MemRegion> {
-        self.regions
-            .iter_mut()
-            .find(|r| addr >= r.base && (addr - r.base) < r.data.len() as u32)
+        self.region_of(addr).map(|i| &mut self.regions[i])
     }
 
     #[inline]
     fn is_owc(addr: u32) -> bool {
-        (soc::ONEWAY_BASE..soc::ONEWAY_BASE + 256 * soc::ONEWAY_STRIDE).contains(&addr)
+        addr.wrapping_sub(soc::ONEWAY_BASE) < 256 * soc::ONEWAY_STRIDE
     }
 
     // ---- physical access (post-MMU) ----
@@ -111,7 +199,8 @@ impl Machine {
         }
         if let Some(r) = self.region(addr) {
             let o = (addr - r.base) as usize;
-            return u32::from_le_bytes([r.data[o], r.data[o + 1], r.data[o + 2], r.data[o + 3]]);
+            let b: [u8; 4] = r.data[o..o + 4].try_into().unwrap();
+            return u32::from_le_bytes(b);
         }
         self.soc.read32(addr)
     }

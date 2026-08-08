@@ -1294,3 +1294,61 @@ camera gap below is now the hard blocker for finishing the walkthrough.
   tree and calls `gfx.flip_screen(bool)`, absent from pinned rev 616bf65f. The
   shipped bao-video is ahead of our source reference; expect runtime `A0/A1` +
   `C0/C8` (both modelled, axes pinned by KAT).
+
+## 2026-08-08 — Memory-path optimisation (address translation + physical routing)
+
+Interpreter speed work confined to the MMU and the physical access path; the
+decoder, the per-instruction device `tick()` and the Zkn AES ops were left
+alone. Console output of `boot_test 3000000000` stays **byte-identical**
+(md5 `1550bd17ceb9d6815fa4df7372c06ca8`), which is the regression guard for
+every change below.
+
+- `src/bus.rs`: physical routing was a **linear scan** over the five memory
+  regions on every access (`regions.iter().find(...)`), with SRAM last. It is
+  now an O(1) `addr>>16` → region-index table (`region_idx`, 64 KiB
+  granularity, 64 KiB of state, still range-checked because AORAM/IFRAM are
+  shorter than a block). A `debug_assert` rejects two regions sharing a block.
+- `src/bus.rs`: new `page_slice()` / `region_bytes()` / `write_region()` give
+  the CPU a resolved (region index, page offset) pair so it can touch the
+  backing `Vec<u8>` directly. `page_slice()` deliberately refuses the OWC
+  window at 0x603d_a000 (it shadows RERAM and must keep its device semantics),
+  and `write_region()` refuses whenever a debug watchpoint is armed or the RRC
+  write-command filter could apply, so those paths behave exactly as before.
+- `src/cpu.rs`: the Sv32 TLB entries now cache the resolved host region as
+  well as the PPN, so a TLB hit on a load/store lands straight on the bytes —
+  no second address decode.
+- `src/cpu.rs`: added a single-entry **instruction-fetch page cache** keyed on
+  (vpn, satp, prv). A hit skips both the walk and the routing, and `step()`
+  pulls all four instruction bytes in one read when they fit inside the page
+  (offset <= 0xffc), instead of two `fetch16` calls. It is cleared by
+  `flush_tlb()` — i.e. on SFENCE.VMA and on any `satp` write — exactly like
+  the TLB, and it caches only the *translation*, never instruction bytes, so
+  code written through the bus is still seen immediately.
+
+Measured on `boot_test 3000000000` (i7-1185G7, box shared with other agents,
+so runs were interleaved and the **min** per variant is quoted):
+3G insns in **164.1 s → 137.1 s wall** = 18.3 → 21.9 MIPS, a **1.20×** speedup.
+
+Instrumented counts over that same 3G run (temporary counters, since removed)
+that decided what *not* to do:
+
+| event | count |
+|---|---|
+| instruction words served by the fetch page cache | 2.956 G (98.6 %) |
+| Sv32 translations | 756.2 M |
+| TLB hits / walks | 623.3 M / 12.8 M (**98.0 % hit rate**) |
+| TLB flushes (satp writes + SFENCE.VMA) | 1.10 M |
+| loads / of which device MMIO | 402.8 M / 1.35 M (0.34 %) |
+| stores / of which device MMIO | 313.0 M / 7.67 M (2.5 %) |
+
+Consequences, so nobody re-does this work:
+
+- **ASID-tagging the TLB is not worth it.** Flushes cost only 12.8 M walks in
+  total (≈12 walks per flush); at ~2 % of translations the whole walker is
+  well under 1 s of a 137 s run. The correctness risk around demand paging and
+  the swapper is real; the payoff is not.
+- **An address-keyed dispatch for the soc.rs device decode is not worth it.**
+  Only ~9 M of 3 G instructions reach a device at all; the ~25-comparison
+  chain costs on the order of 0.1 s.
+- The remaining wall-clock is dominated by things outside this path (notably
+  `Machine::tick()` running every device model once per instruction).
