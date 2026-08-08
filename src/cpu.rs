@@ -201,6 +201,8 @@ pub struct Cpu {
     /// register-sized `Result<u32, Trap>`.
     xl_region: u32,
     xl_roff: u32,
+    pub stat_blocks: u64,
+    pub stat_builds: u64,
 }
 
 impl Cpu {
@@ -231,6 +233,8 @@ impl Cpu {
             blocks: Blocks::new(),
             xl_region: NO_REGION,
             xl_roff: 0,
+            stat_blocks: 0,
+            stat_builds: 0,
         };
         // misa: RV32 + I M A C
         cpu.csr[CSR_MISA] = (1 << 30) | ext('i') | ext('m') | ext('a') | ext('c') | ext('s') | ext('u');
@@ -674,6 +678,7 @@ impl Cpu {
     ) -> Option<(u32, u32)> {
         // Flag the page first: "a block exists ⇒ its page is flagged" is what
         // makes write invalidation airtight.
+        self.stat_builds += 1;
         mach.mark_code_page(pa);
         if self.blocks.ops.len() + MAX_BLOCK_OPS > OPS_CAP {
             mach.invalidate_code();
@@ -861,6 +866,7 @@ impl Cpu {
                 }
             };
             asleep = 0;
+            self.stat_blocks += 1;
             let gen = mach.code_gen;
             let end = start + cnt;
             let mut i = start;

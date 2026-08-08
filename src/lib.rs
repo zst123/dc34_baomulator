@@ -324,6 +324,11 @@ pub extern "C" fn emu_code_inval(e: *mut Emulator) -> u64 {
 }
 
 #[no_mangle]
+pub extern "C" fn emu_stat_blocks(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_blocks }
+#[no_mangle]
+pub extern "C" fn emu_stat_builds(e: *mut Emulator) -> u64 { unsafe { &*e }.cpu.stat_builds }
+
+#[no_mangle]
 pub extern "C" fn emu_time_ns(e: *mut Emulator) -> u64 {
     unsafe { &mut *e }.mach.time_ns
 }

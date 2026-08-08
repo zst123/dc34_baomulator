@@ -232,3 +232,77 @@ fn jal_low_imm_bits() {
     cpu.step(&mut mach, 0);
     assert_eq!(cpu.pc, RAM + 0x2e, "backward jal must honor imm[4:1]");
 }
+
+
+// ---- decoded-block cache: invalidation and step/run_slice equivalence ----
+
+#[test]
+fn rewritten_instruction_is_re_decoded() {
+    // The decoded-block cache keys on physical address, so a plain store over
+    // previously executed code must invalidate it. Without that the boot
+    // corrupts silently: the guest demand-pages and the swapper decrypts code
+    // straight into RAM.
+    let mut mach = Machine::new();
+    mach.add_region(RAM, 0x1_0000, true);
+    let mut cpu = Cpu::new(RAM);
+    mach.write32_phys(RAM, i(0x13, 3, 0, 0, 1)); // addi x3, x0, 1
+    cpu.step(&mut mach, 0);
+    assert_eq!(cpu.x[3], 1);
+
+    cpu.pc = RAM;
+    mach.write32_phys(RAM, i(0x13, 3, 0, 0, 2)); // addi x3, x0, 2
+    cpu.step(&mut mach, 0);
+    assert_eq!(cpu.x[3], 2, "stale decoded op was re-executed");
+}
+
+#[test]
+fn store_into_the_running_block_takes_effect() {
+    // Hardest case: an instruction *inside the block being executed* rewrites a
+    // later instruction of that same block. The block runner has to notice and
+    // bail out mid-block rather than finish walking the stale decode.
+    let prog = [
+        u(0x37, 5, RAM >> 12),     // lui  x5, RAM        (x5 = RAM)
+        u(0x37, 6, 0x00200),       // lui  x6, 0x200
+        i(0x13, 6, 0, 6, 0x193),   // addi x6, x6, 0x193  (word = addi x3,x0,2)
+        s(0x23, 2, 5, 6, 20),      // sw   x6, 20(x5)
+        i(0x13, 3, 0, 0, 1),       // addi x3, x0, 1
+        i(0x13, 3, 0, 0, 9),       // addi x3, x0, 9   <- overwritten above
+    ];
+    let (mut cpu, mut mach) = setup(&prog, &[]);
+    let (n, _) = cpu.run_slice(&mut mach, 0, 6, 0);
+    assert_eq!(n, 6);
+    assert_eq!(cpu.x[6], i(0x13, 3, 0, 0, 2), "test built the wrong word");
+    assert_eq!(cpu.x[3], 2, "the block kept running its stale decoded ops");
+}
+
+#[test]
+fn run_slice_matches_step_instruction_for_instruction() {
+    // `run_slice` (blocks, hoisted interrupt check, batched device ticks) must
+    // be indistinguishable from the per-instruction `step` + `tick` loop.
+    let prog = [
+        i(0x13, 1, 0, 0, 10),    // addi x1, x0, 10
+        i(0x13, 2, 0, 0, 0),     // addi x2, x0, 0
+        r(0x33, 2, 0, 2, 1, 0),  // add  x2, x2, x1    <- loop body
+        i(0x13, 1, 0, 1, -1),    // addi x1, x1, -1
+        b(0x63, 1, 1, 0, -8),    // bne  x1, x0, -8
+        u(0x17, 7, 1),           // auipc x7, 1
+        j(0x6f, 8, 8),           // jal  x8, +8
+        i(0x13, 9, 0, 0, 0x77),  // (jumped over)
+        i(0x13, 10, 0, 0, 0x11), // addi x10, x0, 0x11
+        j(0x6f, 0, 0),           // jal  x0, 0   (spin here)
+    ];
+    let (mut a, mut ma) = setup(&prog, &[]);
+    let (mut c, mut mb) = setup(&prog, &[]);
+    for _ in 0..64 {
+        a.step(&mut ma, 0);
+        ma.tick(10);
+    }
+    let (n, _) = c.run_slice(&mut mb, 0, 64, 10);
+    assert_eq!(n, 64);
+    assert_eq!(a.pc, c.pc);
+    assert_eq!(a.instret, c.instret);
+    assert_eq!(a.x, c.x);
+    assert_eq!(ma.time_ns, mb.time_ns);
+    assert_eq!(a.x[2], 55, "sum 10..1");
+    assert_eq!(a.x[10], 0x11);
+}
