@@ -50,6 +50,10 @@ pub struct Soc {
     pub owc: [u32; 256],
     /// catch-all register-file stubs for apertures we don't model yet
     stubs: Vec<StubRegs>,
+    /// Deferred device time: nanoseconds handed to `tick` since the last
+    /// `settle`, and the number of `tick` calls they arrived in. See `settle`.
+    pend_ns: u64,
+    pend_calls: u64,
 }
 
 pub const ONEWAY_BASE: u32 = 0x603d_a000;
@@ -154,6 +158,8 @@ impl Soc {
                 StubRegs::new(0xe001_9000, 0x1000, "mb_client"),
                 StubRegs::new(0xe001_a000, 0x1000, "resetvalue"),
             ],
+            pend_ns: 0,
+            pend_calls: 0,
         }
     }
 
@@ -411,12 +417,14 @@ impl Soc {
     // ---- external interface (called by Machine) ----
 
     pub fn read32(&mut self, addr: u32) -> u32 {
+        self.settle();
         let v = self.route_read(addr);
         self.sync();
         v
     }
 
     pub fn write32(&mut self, addr: u32, val: u32, mem: &mut Vec<MemRegion>) {
+        self.settle();
         self.route_write(addr, val);
         // execute any UDMA transfers triggered by the write
         for ch in 0..4 {
@@ -451,6 +459,7 @@ impl Soc {
     }
 
     pub fn read8(&mut self, addr: u32) -> u8 {
+        self.settle();
         if addr >= XIP_BASE {
             return self.flash.data.get((addr - XIP_BASE) as usize).copied().unwrap_or(0xff);
         }
@@ -460,12 +469,14 @@ impl Soc {
         self.read32(addr & !3) as u8
     }
     pub fn read16(&mut self, addr: u32) -> u16 {
+        self.settle();
         if (0x4002_0000..0x4002_0000 + 0x2600).contains(&addr) {
             return self.combohash.seg_read(addr - 0x4002_0000, 2) as u16;
         }
         self.read32(addr & !3) as u16
     }
     pub fn write8(&mut self, addr: u32, val: u8, mem: &mut Vec<MemRegion>) {
+        self.settle();
         if (0x4002_0000..0x4002_0000 + 0x2600).contains(&addr) {
             self.combohash.seg_write(addr - 0x4002_0000, 1, val as u32);
             return;
@@ -473,6 +484,7 @@ impl Soc {
         self.write32(addr & !3, val as u32, mem)
     }
     pub fn write16(&mut self, addr: u32, val: u16, mem: &mut Vec<MemRegion>) {
+        self.settle();
         if (0x4002_0000..0x4002_0000 + 0x2600).contains(&addr) {
             self.combohash.seg_write(addr - 0x4002_0000, 2, val as u32);
             return;
@@ -480,40 +492,56 @@ impl Soc {
         self.write32(addr & !3, val as u32, mem)
     }
 
+    /// Advance device time by `ns`.
+    ///
+    /// This is called once per emulated instruction, so it only *records* the
+    /// time; the peripherals are advanced lazily by `settle`. Batching is
+    /// semantically transparent because every point at which device state can
+    /// be observed — any MMIO access, any interrupt-pending evaluation, and
+    /// every host-visible boundary in `lib.rs` — settles first, so a settle is
+    /// always an exact replay of the deferred `tick` calls (see `settle`).
+    #[inline]
     pub fn tick(&mut self, ns: u64) {
+        self.pend_ns += ns;
+        self.pend_calls += 1;
+    }
+
+    /// Flush deferred time into the peripherals and re-propagate the
+    /// cross-device wires.
+    ///
+    /// Only five of the ~25 peripherals model time at all, and each of them is
+    /// replay-exact under batching:
+    /// * `ticktimer`, `d11ctime`, `susres` accumulate ns in a
+    ///   divide-with-remainder accumulator, so the chunking of the ns is
+    ///   invisible (the ticktimer's alarm is `time >= target`, monotonic, so
+    ///   collapsing several ms crossings into one still latches EV_PENDING);
+    /// * `timer0` stops accumulating the instant it fires and only restarts on
+    ///   an MMIO write, which settles first;
+    /// * `bio` models FIFO drain per *tick call* rather than per ns, so it gets
+    ///   the call count explicitly (`tick_n`).
+    /// Everything else has an empty `tick`.
+    #[inline]
+    pub fn settle(&mut self) {
+        if self.pend_calls != 0 {
+            self.settle_slow();
+        }
+    }
+
+    fn settle_slow(&mut self) {
+        let ns = core::mem::take(&mut self.pend_ns);
+        let calls = core::mem::take(&mut self.pend_calls);
         self.ticktimer.tick(ns);
         self.timer0.tick(ns);
         self.d11ctime.tick(ns);
-        self.duart.tick(ns);
-        self.trng.tick(ns);
-        self.dkpc.tick(ns);
-        self.ao_sysctrl.tick(ns);
-        self.iox.tick(ns);
-        self.sysctrl.tick(ns);
-        self.udma_ctrl.tick(ns);
-        self.udc.tick(ns);
-        for i in self.i2c.iter_mut() {
-            i.tick(ns);
-        }
-        self.bio.tick(ns);
-        self.adc.tick(ns);
-        self.combohash.tick(ns);
-        for s in self.spim.iter_mut() {
-            s.tick(ns);
-        }
-        for u in self.uarts.iter_mut() {
-            u.tick(ns);
-        }
-        self.coreuser.tick(ns);
-        self.mailbox.tick(ns);
         self.susres.tick(ns);
-        self.oled.tick(ns);
+        self.bio.tick_n(calls);
         self.sync();
     }
 
     /// Pending bits for custom CSR 0xDC0: bit N = IRQARRAYn, 20=ticktimer,
     /// 21=susres, 22=mailbox, 30=timer0.
     pub fn irq_pending(&mut self) -> u32 {
+        self.settle();
         let mut p = 0u32;
         for (i, a) in self.irqarray.iter_mut().enumerate() {
             if a.irq_pending() != 0 {

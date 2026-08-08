@@ -171,6 +171,10 @@ pub extern "C" fn emu_set_pc(e: *mut Emulator, pc: u32) {
 pub extern "C" fn emu_set_button(e: *mut Emulator, idx: u32, pressed: bool) {
     let e = unsafe { &mut *e };
     if let Some(&(node, row, col)) = BUTTONS.get(idx as usize) {
+        // let the peripherals catch up *before* the event lands, so the wire
+        // propagation (DKPC -> AOFR -> IRQARRAY2) happens on the following
+        // tick exactly as it would without deferred time
+        e.mach.settle();
         let now_ms = (e.mach.time_ns / 1_000_000) as u32;
         e.mach.soc.dkpc.key_event(node, pressed, now_ms);
         e.mach.soc.iox.set_button_matrix(row, col, pressed);
@@ -195,7 +199,9 @@ pub extern "C" fn emu_set_button(e: *mut Emulator, idx: u32, pressed: bool) {
 ///     enough — the badge-type pins must be driven too.
 #[no_mangle]
 pub extern "C" fn emu_set_pin(e: *mut Emulator, port: u32, bit: u32, level: bool) {
-    unsafe { &mut *e }.mach.soc.iox.set_pin(port as usize, bit as u8, level);
+    let e = unsafe { &mut *e };
+    e.mach.settle();
+    e.mach.soc.iox.set_pin(port as usize, bit as u8, level);
 }
 
 /// Read back the resolved level of an IOX pin (output drive, external input
@@ -263,6 +269,9 @@ pub extern "C" fn emu_run(e: *mut Emulator, max_insns: u32, ns_per_insn: u32) ->
             asleep = 0;
         }
     }
+    // settle at the slice boundary so any host inspection of device state
+    // between `emu_run` calls sees a fully advanced machine
+    e.mach.settle();
     e.dump_kick1();
     e.sync_host();
     asleep

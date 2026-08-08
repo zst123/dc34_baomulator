@@ -154,17 +154,31 @@ impl Bio {
     }
 
     pub fn tick(&mut self, _ns: u64) {
+        self.tick_n(1);
+    }
+
+    /// `n` back-to-back `tick`s, collapsed. The BIO model advances per tick
+    /// *call* rather than per nanosecond, so the SoC's deferred-time batching
+    /// hands it the call count and this reproduces the loop exactly.
+    pub fn tick_n(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
         // FIFO0 (AvTrng): core produces data continuously once kicked
         if self.kicked[0] && self.level[0] < 4 {
-            self.level[0] += 1;
+            self.level[0] = (self.level[0] as u64 + n).min(4) as u8;
         }
         // TX FIFOs (LED data): the core drains them steadily
-        self.drain_ctr += 1;
-        if self.drain_ctr % 4 == 0 {
+        let before = self.drain_ctr;
+        // (a >4-billion-call batch cannot happen; clamp so the arithmetic
+        // below stays exact rather than silently truncating)
+        self.drain_ctr = self.drain_ctr.wrapping_add(n.min(u32::MAX as u64) as u32);
+        // number of multiples of 4 crossed by (before, before + n]
+        let drains = (self.drain_ctr / 4).wrapping_sub(before / 4);
+        if drains != 0 {
+            let d = drains.min(u8::MAX as u32) as u8;
             for f in 1..4 {
-                if self.level[f] > 0 {
-                    self.level[f] -= 1;
-                }
+                self.level[f] = self.level[f].saturating_sub(d);
             }
         }
     }
