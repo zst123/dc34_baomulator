@@ -25,8 +25,6 @@ pub struct Machine {
     /// is only a *candidate*: the offset is still range-checked.
     region_idx: Vec<u8>,
     pub soc: Soc,
-    /// virtual clock in nanoseconds since reset
-    pub time_ns: u64,
     /// debug: current pc (set by Cpu each step) + write watchpoint
     pub cur_pc: u32,
     pub satp: u32,
@@ -42,7 +40,6 @@ impl Machine {
             regions: Vec::new(),
             region_idx: vec![RIDX_NONE; RIDX_LEN],
             soc: Soc::new(),
-            time_ns: 0,
             cur_pc: 0,
             satp: 0,
             watch_addr: 0,
@@ -276,8 +273,28 @@ impl Machine {
     /// call; the peripherals absorb the time lazily (see `Soc::tick`).
     #[inline]
     pub fn tick(&mut self, ns: u64) {
-        self.time_ns += ns;
         self.soc.tick(ns);
+    }
+
+    /// `tick` applied `calls` times for a total of `ns` nanoseconds. Identical
+    /// to the loop of individual calls (`Soc::tick` only accumulates the pair),
+    /// but lets `emu_run` collapse an idle WFI stretch in closed form.
+    #[inline]
+    pub fn tick_n(&mut self, ns: u64, calls: u64) {
+        self.soc.tick_n(ns, calls);
+    }
+
+    /// Virtual time in nanoseconds since reset.
+    ///
+    /// The clock lives in `Soc` next to the deferred `(pend_ns, pend_calls)`
+    /// pair rather than in `Machine`, so `tick` — which runs on every single
+    /// emulated instruction — dirties one cache line instead of two. The total
+    /// is `settled + still-deferred`; `settle` moves time from the second to
+    /// the first without changing the sum, so this is exact at every point,
+    /// settled or not.
+    #[inline]
+    pub fn time_ns(&self) -> u64 {
+        self.soc.time_ns()
     }
 
     /// Force the peripherals to catch up with the virtual clock. Only needed
@@ -295,7 +312,7 @@ impl Machine {
 
     /// Current virtual time in microseconds (CSR `time` reads).
     pub fn time(&self) -> u64 {
-        self.time_ns / 1000
+        self.time_ns() / 1000
     }
 
     /// DMA helper for devices: read a physical byte (memory regions only).
