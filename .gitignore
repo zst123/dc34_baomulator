@@ -8,3 +8,7 @@
 # Upstream firmware archive — redundant with research/latest/*.uf2,
 # re-downloadable from https://defcon.org/34b/latest.zip
 /research/latest.zip
+
+# Agent worktrees (git worktree add). The branches they point at are real refs
+# in this repo; only the checkouts are disposable.
+/.claude/
