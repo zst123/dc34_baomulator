@@ -1352,3 +1352,129 @@ Consequences, so nobody re-does this work:
   chain costs on the order of 0.1 s.
 - The remaining wall-clock is dominated by things outside this path (notably
   `Machine::tick()` running every device model once per instruction).
+
+## 2026-08-08 — PERFORMANCE PASS (3 agents in isolated worktrees)
+
+**RESULT: 2.21x faster (54.7% less wall clock) on `boot_test 3000000000`**,
+reproduced identically under two different load conditions, all 12 benchmark
+runs golden-verified:
+
+```
+contended:  base min 257.25s -> opt min 116.54s   2.21x
+idle:       base min 257.74s -> opt min 116.63s   2.21x
+```
+
+**DO NOT compare absolute timings across this session.** The VM host degraded
+badly partway through: the SAME `fefe5b2` binary on the SAME 200M workload took
+**5.23 s early in the session and 19.60 s later** (~3.7x slower; no cpufreq
+exposed, so host contention or thermal). The early "quiet baseline" of 127.2 s /
+23.6 MIPS is therefore a stale reference — the same binary measures ~258 s now.
+This is also why no agent ever reproduced that baseline, which looked like a
+mystery at the time. **Only ratios measured contemporaneously and interleaved
+are meaningful here**; that is exactly what `tools/bench.sh` exists to produce.
+
+**The enabling trick: a golden-output oracle.** The 3e9 console output is
+byte-identical across runs — md5 `1550bd17ceb9d6815fa4df7372c06ca8`, verified
+twice before any optimization. Every perf change was required to preserve it.
+For work that reorders *when* device time advances, this is what makes
+"semantically transparent" checkable in one command instead of arguable.
+**If an optimization needs the golden updated, that is a behaviour change
+needing justification — not a new baseline.**
+
+### What landed (all four verified golden-identical)
+
+- `222d292` **TICK — 1.26×.** `emu_run` ticked ~25 peripherals every
+  instruction, but **only 5 model time at all**; the other 20 are empty
+  `fn tick(&mut self, _ns: u64) {}`. Plus a full cross-device `sync()` per
+  instruction. Now `Soc::tick` only accumulates ns; `settle()` flushes at every
+  observation point: the 6 MMIO entry points, `irq_pending()`, end of each
+  `emu_run` slice, and **before** `emu_set_button`/`emu_set_pin` mutate state
+  (that ordering preserves the one-tick-late DKPC→IRQARRAY2 propagation).
+  `Bio::tick_n(n)` reproduces the per-tick-*call* FIFO drain in closed form.
+- `a7c2e6d` **MEM — 1.20×.** `read*/write*_phys` ran a linear
+  `regions.iter().find()` over 5 regions on every access with SRAM last;
+  replaced by an `addr>>16` → region-index table (candidate still range-checked).
+  TLB entries now also cache the resolved host region + page offset, so a hit
+  needs no second decode. Single-entry fetch page cache keyed on
+  `(vpn, satp, prv)`, cleared by `flush_tlb`. Measured: fetch cache serves
+  **98.6%** of instructions, TLB hit rate **98.0%**.
+- `9768a37` **DECODE (AES hunks only) — part of its +16.7%.** Its instruction
+  histogram over the full boot: **Zkn AES ops are 8.8% of ALL executed
+  instructions** (~265M), **92% of them `aes32esmi`** — the swapper's
+  AES-GCM-SIV path. MixColumns is now a const-built 256-entry table per
+  direction instead of `xtime`/`gf_mul` per instruction (the decrypt path ran an
+  8-iteration `gf_mul` loop four times *per instruction*). The twelve aes32
+  encodings are recognised by `f7 & 0x19 == 0x11` instead of a 4-way compare.
+- `3c101c8` **pc-ring gating.** `Cpu::step` wrote into a 16 KiB circular buffer
+  every instruction for a view only debug bins read. Now behind
+  `Cpu::pc_ring_on` + `emu_pc_ring_enable`, off by default; the 8 bins that call
+  `emu_pc_ring` enable it themselves. `mach.cur_pc`/`mach.satp` stay
+  unconditional — single stores, and the watchpoint/OLED caller logs need them.
+
+### MERGE HAZARD — two agents built the SAME optimization
+
+agent-DECODE and agent-MEM independently implemented an instruction-fetch page
+cache + one-shot 32-bit fetch. The merge conflicted **inside `step()`**, with
+the conflict boundary splitting the function mid-structure (git matched a common
+suffix that was not semantically common). Resolution: abort the merge, keep
+MEM's — it is a strict superset, being **virtual-keyed** so a hit skips the page
+walk AND the routing, where DECODE's is **physical-keyed** and skips routing
+only — then cherry-pick DECODE's AES work as an isolated 3-hunk patch, which
+applied clean. **Lesson for future parallel perf agents: scope by
+*optimization*, not just by file, or two agents will build the same thing and
+one effort is wasted.**
+
+### Dead ends — recorded so nobody re-runs them
+
+- **SCE hardware AES/PKE: firmware never touches them.** `soc.rs` stubs
+  `0x4002_d000 "aes"` and `0x4002_c000 "pke"`. Hypothesis was that the guest
+  falls back to software crypto because we stub them. **Disproved:**
+  `rwatch 0x4002c000 0x4002e000 0 3000` → **0 writes across the whole 3e9 boot**.
+  The guest genuinely uses the Zkn scalar path. This was the biggest speculative
+  win on the list; killed for the cost of one instrumented run.
+- **Dense dispatch jump tables** (`match op*8+f3` for RVC, `(instr>>2)&0x1f` for
+  32-bit): consistent **~3% REGRESSION** in all 5 interleaved pairs. LLVM
+  handles the original sparse matches better than the "denser is better"
+  intuition.
+- **`#[inline(always)]` on `load`/`store`**: slower in every run (code bloat in
+  `exec32`/`exec16` outweighs constant-folding the size/sign match).
+- **ASID-tagging the TLB**: costed out at <1 s of a 137 s run (1.10M flushes
+  cost only 12.8M walks total, ~2% of translations). Not worth the correctness
+  risk around demand paging / swapper page steal / A-D updates.
+- **Address-keyed device dispatch in soc.rs**: only ~9M of 3e9 instructions
+  reach a device at all (~0.34% of loads, 2.5% of stores). ~0.1 s. Skipped.
+- **Returning `(pa, region, roff)` from `translate`**: measurably *worse* — the
+  fat `Result<(u32,u32,u32), Trap>` returns through memory on the hottest path.
+  Moved the extra outputs into `Cpu` fields to keep the return register-sized.
+
+### Tooling
+
+`tools/bench.sh BASE_REF OPT_REF REPS INSNS` — builds each ref in its own
+worktree + target dir under **/var/tmp** (never /tmp: 3.7 GB tmpfs, exhausted
+once already by concurrent agent builds), runs **interleaved** A/B taking
+**min per variant** (contention only ever makes a run slower, so min is the
+right statistic), and checks opt-vs-base output equivalence on every rep —
+plus the golden md5 when INSNS is exactly 3e9.
+
+**Benchmarking caveat that bit every agent:** this box is a 4-core VM and was
+never quiet during the session. Same-binary runs varied 12→46 s at 300M, and
+nobody reproduced the 127.2 s reference baseline while others were running
+(cleanest agent BASE runs were 137.9 s and 164 s). **Trust the ratio, not the
+absolute**, and always interleave.
+
+### Remaining headroom (not done)
+
+- Apply the `ram_page` trick to the **data** path: `read8/16/32_phys` still run
+  the OWC range test + region scan for every data access (~24% of instructions
+  do one). `Machine::ram_page`/`ram_read32` already exist to reuse.
+- **L0 ITLB** (1-entry, vpn-tagged) in front of `translate()` to cut the TLB
+  index + 12-byte entry copy + `perm_ok` on every fetch.
+- `emu_run` iterates the `e.patches` Vec every instruction and re-derives the
+  U-mode `lastpc` slot.
+- Hot CSRs (`satp`, `sstatus`, `sepc`, `scause`, `sim`) are scattered through a
+  4096-entry / 16 KiB array; promoting them to named fields should help cache
+  locality.
+- **Structural, higher risk:** decoded-instruction cache; basic-block execution
+  (hoists interrupt checks to block boundaries — *will* change IRQ timing and
+  break the golden, so it belongs behind an opt-in `--fast` mode with today's
+  exact mode kept as the regression oracle).
