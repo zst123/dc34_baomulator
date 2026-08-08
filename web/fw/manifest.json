@@ -1,0 +1,34 @@
+{
+  "images": [
+    {
+      "name": "loader",
+      "chunks": [
+        {
+          "addr": 1611005952,
+          "file": "loader.0.bin",
+          "len": 176640
+        }
+      ]
+    },
+    {
+      "name": "xous",
+      "chunks": [
+        {
+          "addr": 1611267328,
+          "file": "xous.0.bin",
+          "len": 3179264
+        }
+      ]
+    },
+    {
+      "name": "swap",
+      "chunks": [
+        {
+          "addr": 1879048192,
+          "file": "swap.0.bin",
+          "len": 1171712
+        }
+      ]
+    }
+  ]
+}

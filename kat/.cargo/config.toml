@@ -1,0 +1,8 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+rustflags = [
+    "--cfg", "curve25519_dalek_backend=\"fiat\"",
+    "-C", "link-arg=-Tkat.ld",
+]

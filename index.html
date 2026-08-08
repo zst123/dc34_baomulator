@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html>
+<title>
+    DEF CON 34 Badge Help Page
+</title>
+<meta charset="utf-8">
+<meta property="og:type" content="website">
+
+<!-- Looking for the secret key? Let me get you started: 7ad8_4ed0_e00a_ec04_99ed_e656_15e1_da51. Good luck! Drop a note to dc34@baochip.com once you've cracked the security. -->
+
+<style>
+  html {
+   font-family: Courier New, monospace, sans-serif;
+   scroll-behavior: smooth;
+  }
+  body {
+    color: #ffffff;
+    background-color: #222222;
+    overflow-wrap: break-word;
+    display: grid;
+    grid-template-columns: 1fr min(80rem, 90%) 1fr;
+    font-size: 20px;
+  }
+  body > * {
+    grid-column: 2;
+  }
+  h1 {
+    color: #99cc77;
+    text-align: left;
+    font-size: xx-large;
+    margin-bottom: 0.0em;
+  }
+  h2 {
+    color: #99cc77;
+    text-align: center;
+    font-size: xx-large;
+    margin-bottom: 0.0em;
+  }
+  h3 {
+    color: #eecc66;
+    text-align: left;
+    font-size: larger;
+    margin-bottom: 0.0em;
+  }
+  .centered {
+    display: flex;
+    justify-content: center;
+  }
+  a {
+    color: #88ddff
+  }
+  ul li {
+    list-style-type: square;
+  }
+  ul ul li {
+    list-style-type: circle;
+  }
+</style>
+
+<body>
+  <h2>DEFCON 34 Badge</h2>
+    <h3>Need Help? Join the Baochip Community!</h3>
+    <p><a href="https://discord.gg/hyWrYz7fa">Discord</a> (link expires Aug 30) or <a href="https://matrix.to/#/#precursor.dev:matrix.org">Matrix</a></p>
+
+    <h1>At the Conference</h1>
+
+    <h3>How To Exchange Light Patterns</h3>
+    <ol>
+      <li>Press the middle button on your badge to reveal a nonce QR code</li>
+      <li>Ask the light donor to scan your nonce QR code (middle button activates the camera)</li>
+      <li>Scan the light donor's encrypted light pattern QR code</li>
+      <li>Review the new light pattern and decide to keep or rollback</li>
+    </ol>
+
+    <h3>Badge Customization</h3>
+    <ul>
+      <li><a href="https://github.com/bunnie/dc34-image">dc34-image</a> - Python script to upload an image to display on your badge's screen via USB-serial</li>
+      <li><a href="https://github.com/bunnie/dc34-bio">dc34-bio</a> - Python script to upload BIO I/O co-processor binaries (for SAO hacking)</li>
+      <ul>
+          <li><a href="https://github.com/baochip/bio-sim">BIO-sim</a>: develop code using open-source RTL simulation of the BIO CPU!</li>
+          <li><a href="https://github.com/baochip/bio-loader">BIO-loader</a>: load BIO code onto a Dabao through serial</li>
+          <li><a href="https://baochip.com/bio-surfer/">BIO-surfer</a>: view simulation results with an <a href="https://baochip.com/bio-surfer/">on-line browser</a></li>
+      </ul>
+
+    </ul>
+    <p>Found a secret key? Other 0-days? Help us improve, drop a note to dc34@baochip.com and share your findings.</p>
+    <ul>
+      <li>Check that your exploit works on the <em>latest</em> firmware, see the section on <a href="#Updates">Updates</a> below.</li>
+      <li>Or, better yet, make a PR contribution or open an issue directly on the source code repos!</li>
+    </ul>
+
+    <h1>After the Conference</h1>
+
+    <h3>Convert to a Security Token</h3>
+    <p>Follow the printed instructions included with your badge conversion kit to turn your badge into a hardware security token. You will need a T6 star (Torx) screwdriver bit.</p>
+
+    <h3>Browser Extension for Password Management</h3>
+        <p>Converts the current page's URL & local time into a scannable QR code. Use with your badge in "token mode" to manage plaintext passwords and TOTPs.</p>
+        <ul>
+          <li><a href="https://chrome.google.com/webstore/detail/fbjafgnnhopnfkbiegkgncbhadjcgoap">Chrome</a></li>
+          <li><a href="https://addons.mozilla.org/addon/baochip-qr/">Firefox</a></li>
+        </ul>
+
+    <h3 id="Updates">Updates</h3>
+    <ul>
+      <li>You'll want the latest firmware: <a href="https://ci.betrusted.io/releases/latest/baochip/dc34-badge/latest.zip">baochip hosted</a> / <a href="https://defcon.org/34b/latest.zip">DEFCON mirror</a>. You know the drill: vulnerabilities are found, vulnerabilities are patched. And yes, there's already a patch.</li>
+      <li>How to apply:</li>
+      <ul>
+        <li>Hold any button on the device while pressing reset or power cycling</li>
+        <ul>
+          <li>Reset is the flat panel on the lower right hand edge</li>
+        </ul>
+        <li>The screen should say "Update mode"</li>
+        <li>Connect device to a host computer via USB</li>
+        <li>Copy the contents of the zip file (three files: loader.uf2, xous.uf2, swap.uf2) onto the newly enumerated mass storage device</li>
+        <ul>
+          <li>Do *not* copy the raw .zip file - extract it first!</li>
+          <li>If you're running Linux, be sure to type "sync" or unmount to ensure files are actually transferred.</li>
+        </ul>
+        <li>Press any button to commit the files. Failing to do this will leave the swap partition partially unwritten.</li>
+        <li>If the update fails or aborts, you can retry it by entering "Update Mode" again.</li>
+      </ul>
+      <li>Failing to type "sync" on Linux, and failing to press a button to commit the files after an update are the two most common causes of a failed update.</li>
+    </ul>
+
+    <h3>Source Code</h3>
+    <ul>
+      <li><a href="https://github.com/bunnie/dc34-vault">dc34-vault</a> - <b>Build instructions are in this repo</b>. App that implements hardware token functionality & conference badge UI elements</li>
+      <li><a href="https://github.com/bunnie/dc34-console">dc34-console</a> - app that implements the REPL shell, power management, and LED drivers</li>
+      <li><a href="https://github.com/bunnie/dc34-api">dc34-api</a> - common API crate for inter-process calls and shared structures</li>
+      <li><a href="https://github.com/betrusted-io/xous-core/">Xous OS</a> - pure Rust microkernel OS featuring virtual memory and message passing</li>
+      <li>See the <a href="https://betrusted.io/xous-book/">Xous Book</a> for more info</li>
+      <li><a href="https://github.com/bunnie/dc34-core-hw">dc34-core-hw</a> - hardware design for the core module</li>
+    </ul>
+    <p>You might also be interested in:</p>
+    <ul>
+      <li><a href="https://github.com/orgs/micropython/discussions/19580">Micropython experimental port</a> - a work-in-progress, targets the Dabao eval board; could be ported to the badge</li>
+      <li>A third-party <a href="https://github.com/ArmstrongSubero/dabao-sdk">C SDK</a> for those who don't want to code in Rust.</li>
+      <li><a href="https://payhip.com/b/EwSZv">The Dabao Book</a>, a reference manual for the Dabao dev board; much of the material here is relevant to the dc34 badge.</li>
+    </ul>
+
+    <h3>Baochip-1x SoC</h3>
+    <p>The badge uses a brand new, just-launched system on chip. It's both literally and figuratively transparent to facilitate user inspection and trust.</p>
+    <ul>
+        <li><a href="https://github.com/baochip/baochip-1x/blob/main/docs/src/images/soc-top-diagram.png">Block
+                diagram</a></li>
+        <li><a href="https://github.com/baochip/baochip-1x">Chip source code</a></li>
+        <li>Reference guide for the <a href="https://ci.betrusted.io/bao1x-cpu/">core complex</a> and <a
+                href="https://ci.betrusted.io/bao1x/">peripherals</a></li>
+        <li><a href="https://baochip.github.io/baochip-1x/">Hardware reference</a>
+        <li>Hi-res <a href="./baochip-reference-sec.fail.jpg">reference die image</a> courtesy of <a href="https://sec.fail">Fail Sec Labs</a></li>
+        <li>Make your own chip images using <a href="https://bunnie.org/iris">IRIS</a></li>
+    </ul>
+
+    <h3>Need Help? Join the Baochip Community!</h3>
+    <p><a href="https://discord.gg/hyWrYz7fa">Discord</a> (link expires Aug 30) or <a href="https://matrix.to/#/#precursor.dev:matrix.org">Matrix</a></p>
+
+    <h1>Team</h1>
+    <ul>
+      <li><a href="https://en.wikipedia.org/wiki/Andrew_Huang_(hacker)">bunnie</a>: badge team ring leader. Hardware hacker, open source activist and general troublemaker.</li>
+      <ul>
+        <li>A designer of the Baochip-1x SoC</li>
+        <li>Designer of the core module circuit board and plastics mechanical design</li>
+        <li>Author of the badge firmware</li>
+        <li>Coordinator for manufacturing & operations</li>
+        <li>Follow bunnie on <a href="https://bsky.app/profile/bunnie.org">Bluesky</a> or <a href="https://social.treehouse.systems/@bunnie">Mastodon</a>, or check out his <a href="https://bunniestudios.com">blog</a></li>
+        <li><em>Good at following instructions. Bad at obeying rules.</em></li>
+        <!-- ~~ Missing burning man ~~ -->
+      </ul>
+      <li>Thanks to <a href="https://cheeso.io/">Cheeso</a> for the badge art, ecosystem advice and marketing support. Cheeso team bio:</li>
+      <ul>
+        <li>Yafsec</li>
+          <ul>
+            <li>NL team lead. Responsible for the badge design together with Delia and for fully exhausting Cheeso's time in the process</li>
+            <li><em>Yafsec here, old hacker from the Netherlands, mostly known for something that prevents me from traveling to the US at this point in time. Check out Darknet Diaries episode 87 if you want to know more. Proud member of the GGOH, part of the Defcon Holland group and lifetime member of DC672. And I am not Kevin Nash.</em></li>
+          </ul>
+        </li>
+        <li>Delia</li>
+          <ul>
+            <li>Cheeso lead. Responsible for the artwork, overall team sanity and making super weird ideas look intentional</li>
+            <li><em>Hi, I am Delia, a Romanian expat living in the Netherlands. I run Cheeso.io, where I spend most of my time creating or breaking things, and fixing details nobody notices while convincing myself it was worth it. So I hope you like the design, because I zoomed in to 420% more times than I'd like to admit.</em></li>
+          </ul>
+        </li>
+        <li>Wietsman</li>
+          <ul>
+            <li>Joker and time management wizard. Responsible for electrical wellness checks, placement & initial routing of the badge carrier PCB</li>
+            <li><em>I am Wietsman. Pentester by day, Lego builder by night, from the back corner of the Netherlands. I love hacking solar panels and other hardware, and I have built a couple of badges for different cons in the past years. If you think the SAO specs sheet is a spec sheet, bite me.</em></li>
+          </ul>
+        </li>
+      </ul>
+      <li>Shoutout to <a href="https://grandideastudio.com/">Kingpin</a>, thanks for making the first electronic badges and getting this whole ecosystem started!</li>
+      <li>Vendors: Couldn't do it without your excellent execution</li>
+      <ul>
+        <li><a href="https://aqs-inc.com/">AQS</a> as general contractor: material handling, SMT, final assembly & testing</li>
+        <li><a href="https://www.kingcredie.com/">King Credie</a> for all the highly customized PCBs</li>
+        <li><a href="https://www.jiadasolution.com/">Jiadaxing</a> for the plastic cases and Uber badge machining</li>
+        <li><a href="https://aquaboothinseg.com/">Aqua Jiang</a> for sourcing and logistics support</li>
+        <li><a href="https://baochip.com">Baochip</a> makes the Baochip-1x SoC that powers the badge in collaboration with <a href="https://crossbar-inc.com/">Crossbar</a></li>
+      </ul>
+    </ul>
+
+</body>
+
+</html>

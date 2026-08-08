@@ -1,0 +1,10 @@
+# Vendored Rust toolchain (~775 MB) — recreated by the setup in AGENTS.md
+/toolchain/
+
+# Build output. Note builds must NOT target the hgfs share (it corrupts linker
+# output); AGENTS.md/build.sh set CARGO_TARGET_DIR=/tmp/baomulator-target.
+/target/
+
+# Upstream firmware archive — redundant with research/latest/*.uf2,
+# re-downloadable from https://defcon.org/34b/latest.zip
+/research/latest.zip
