@@ -6,10 +6,21 @@
 use std::path::Path;
 
 fn main() {
-    let max: u32 = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200_000_000);
+    // u64, and a hard error on a bad argument. This used to be a u32 parsed
+    // with `.ok().unwrap_or(200_000_000)`, so any value above 4.29e9 overflowed,
+    // silently fell back to 200M, and produced a measurement of something other
+    // than what was asked for — two runs at 6e9 and 7e9 quietly measured the
+    // same 200M window.
+    let max: u64 = match std::env::args().nth(1) {
+        None => 200_000_000,
+        Some(s) => match s.parse() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("boot_test: bad instruction count {s:?}: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     let mut e = baomulator::emu_new();
     let fw = [
         (0x6006_0000u32, "web/fw/loader.0.bin"),
@@ -36,8 +47,8 @@ fn main() {
     let mut total = 0u64;
     let mut last_console = 0usize;
     let mut printed_kernel = false;
-    while total < max as u64 {
-        let slice = 1_000_000u32.min(max - total as u32);
+    while total < max {
+        let slice = 1_000_000u64.min(max - total) as u32;
         baomulator::emu_run(e, slice, 10);
         total += slice as u64;
         let satp = baomulator::emu_dbg_csr(e, 0x180);

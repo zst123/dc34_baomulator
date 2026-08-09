@@ -34,6 +34,27 @@ const CONFIG = {
   maxSliceInsns: 1_000_000,
   // characters of console kept in the DOM (the wasm side is capped separately)
   consoleMaxChars: 200_000,
+  // Pace emulated time against wall-clock time.
+  //
+  // Without this the badge's clock races. The emulator's only way to outrun
+  // real time is the WFI fast-forward in `Cpu::run_slice`: while the guest is
+  // asleep each step advances the virtual clock by `nsPerInsn * 2048` (20.5 us)
+  // instead of 10 ns, so host CPU is not burned spinning on a sleeping core.
+  // That is fine while the badge is busy — measured over 3e9->4e9 instructions
+  // it averages 119 ns/instruction, only ~2-3x real time — but a *fully* idle
+  // badge advances ~276 s of emulated time per wall second at browser speeds.
+  // The clock visibly leaps, and anything the guest times against it (idle
+  // timeouts, animations, the ticktimer) fires far too early.
+  //
+  // So: run at most `realtime` emulated nanoseconds per wall nanosecond.
+  // Running BEHIND is always allowed — the emulator is slower than the real
+  // 350 MHz part during any busy stretch and must never be throttled for that.
+  // Only the getting-ahead case is clamped.
+  paceRealtime: true,
+  // Cap on how much lost time may be made up in one frame. Without it, a
+  // backgrounded tab (rAF stops firing) returns owing minutes of emulated time
+  // and sprints to repay it, which is the very behaviour being fixed.
+  maxCatchUpMs: 50,
 };
 
 let E = 0;
@@ -42,6 +63,8 @@ let running = true;
 let lastRateT = 0;
 let insnsPerMs = 0;        // observed emulation throughput
 let sliceInsns = 50_000;   // retuned every frame from `insnsPerMs`
+let lastFrameT = 0;        // performance.now() of the previous frame
+let paceTargetNs = 0;      // absolute emulated ns the pacer is aiming at
 let consoleText = "";      // mirror of the console DOM, kept bounded
 const statusEl = document.getElementById("status");
 const consoleEl = document.getElementById("console");
@@ -78,11 +101,42 @@ async function boot() {
 function tick() {
   if (running) {
     const t0 = performance.now();
+    // Budget of emulated time for this frame: the wall time since the last
+    // one, so 1 s of emulated badge time takes 1 s of real time. `deadlineNs`
+    // is absolute emulated time, not a delta, so a frame that under-runs its
+    // budget is naturally made up by the next one — up to `maxCatchUpMs`.
+    let deadlineNs = 0;
+    if (CONFIG.paceRealtime) {
+      const nowNs = Number(wasm.emu_time_ns(E));
+      const wallDeltaMs = lastFrameT ? t0 - lastFrameT : 0;
+      // Clamp the target to a window around where the guest actually is.
+      //   lower bound  nowNs                    - never ask for time already spent
+      //   upper bound  nowNs + maxCatchUpMs     - bound the DEBT
+      // The upper bound is the important one. During boot the emulator runs
+      // well below real time, so an unclamped target accumulates minutes of
+      // arrears; the instant the badge idled, the WFI fast-forward would sprint
+      // to repay them and the clock would leap again — the original bug wearing
+      // a different hat. Arrears beyond the cap are simply forgiven.
+      paceTargetNs = Math.min(
+        Math.max(paceTargetNs + wallDeltaMs * 1e6, nowNs),
+        nowNs + CONFIG.maxCatchUpMs * 1e6);
+      deadlineNs = paceTargetNs;
+      // Already ahead of the wall clock (the guest is idling and the WFI
+      // fast-forward has run away with the clock): do no work at all this
+      // frame. This is the case that produced "jumping 100 s per second".
+      if (nowNs >= deadlineNs) {
+        lastFrameT = t0;
+        paintAndSchedule();
+        return;
+      }
+    }
+    lastFrameT = t0;
     let ran = 0, elapsed = 0;
     do {
       wasm.emu_run(E, sliceInsns, CONFIG.nsPerInsn);
       ran += sliceInsns;
       elapsed = performance.now() - t0;
+      if (deadlineNs && Number(wasm.emu_time_ns(E)) >= deadlineNs) break;
     } while (elapsed < CONFIG.frameBudgetMs);
     if (elapsed > 0) {
       // Smooth the estimate: a single frame that lost the CPU to something
@@ -92,6 +146,14 @@ function tick() {
         Math.round(insnsPerMs * CONFIG.frameBudgetMs * CONFIG.sliceTargetFraction)));
     }
   }
+  paintAndSchedule();
+}
+
+// Blit the LCD if the emulator marked it dirty, then queue the next frame.
+// Split out of `tick` so the pacer's "already ahead, skip this frame" path
+// still repaints and still schedules — skipping emulation must not freeze the
+// display or stop the loop.
+function paintAndSchedule() {
   if (wasm.emu_fb_take_dirty(E)) {
     const len = wasm.emu_fb_len(E);
     if (len > 0) {
