@@ -2584,3 +2584,64 @@ Nothing to fix on our side. Documented in USAGE.md with the workaround (create a
 gene first). The three camera defects found while chasing this — the "cover"
 crop that mangled QR codes, the `.min()` precedence bug and the `w*h*2` overflow
 — were real and are fixed in d5995a1.
+
+## 2026-08-09 — badge type straps: the way out of the factory-test walkthrough
+
+The badge boots into `VaultMode::FactoryTest` — the self-test walkthrough, not
+the normal UI — because dc34-vault's `read_badgetype_pins()` (config.rs:510)
+samples `SAO_GPIO[..3] = [(PC,5), (PC,6), (PC,14)]` and builds `bits |= 1 << i`
+for each pin reading HIGH. Our IOX models every external input as pulled high,
+so an unstrapped badge reads `0b111 = 7 = None`, which gives
+`AttachState::FactoryNew` and hence `FactoryTest`.
+
+**Strapping any real type is the unlock.** Verified against the firmware with a
+new `src/bin/badgetype.rs`, which drives pins pre-boot and prints what the vault
+itself decides:
+
+```
+PC5 low  -> PC5=0 PC6=1 PC14=1 -> bits 6
+  badge type measured: Goon,  stored type: None, attach_state: FirstMate
+  initial mode: Idle
+PC6 low  -> PC5=1 PC6=0 PC14=1 -> bits 5
+  badge type measured: Human, stored type: None, attach_state: FirstMate
+  initial mode: Idle
+```
+
+Both give **`attach_state: FirstMate` and `initial mode: Idle`** instead of
+FactoryNew/FactoryTest. So this is what gets the badge past the walkthrough that
+has blocked the UI since the camera work — no `MiddleScan`, no jog-press
+sequence, straight to the vault's normal Idle screen.
+
+### The mapping, since it is easy to get backwards
+
+| BadgeType | code | PC5 | PC6 | PC14 |
+|---|---|---|---|---|
+| Uber | 0 | low | low | low |
+| Other | 1 | HIGH | low | low |
+| Community | 2 | low | HIGH | low |
+| Village | 3 | HIGH | HIGH | low |
+| CtfContest | 4 | low | low | HIGH |
+| **Human** | **5** | **HIGH** | **low** | **HIGH** |
+| **Goon** | **6** | **low** | **HIGH** | **HIGH** |
+| None (default) | 7 | HIGH | HIGH | HIGH |
+
+Bit *i* is `SAO_GPIO[i]`, and a pin reading **high sets** its bit — so a strap
+is a pin pulled **low**. `emu_set_pin(E, 2, 5, false)` therefore selects **Goon**
+(clearing bit 0 of 0b111 leaves 0b110 = 6), not Human; Human needs PC6 low.
+This was requested as "the human pinout" with the PC5 command, and the firmware
+disagreed with the name — recorded here because the off-by-one is not obvious
+from the header.
+
+### Where it is applied
+
+`web/main.js`: `CONFIG.badgeType` (default `"Human"`), with
+`CONFIG.badgeTypePins` / `badgeTypeCodes` alongside, applied by
+`applyBadgeType()` immediately after the firmware is loaded and **before the
+first instruction runs** — the vault samples these pins once and caches the
+answer, so setting them later does nothing. `null` restores the floating pins
+and the factory-test flow.
+
+Deliberately NOT changed in `Iox::new()`: that would move the golden hash and
+change every native harness at once. The straps are a host-side choice, the same
+way VBUS and the camera frame are. `badgetype PORT,BIT,LEVEL ...` exercises any
+combination natively.

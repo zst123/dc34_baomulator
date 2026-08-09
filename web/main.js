@@ -51,6 +51,25 @@ const CONFIG = {
   // 350 MHz part during any busy stretch and must never be throttled for that.
   // Only the getting-ahead case is clamped.
   paceRealtime: true,
+  // Badge type, strapped on the SAO pins BEFORE the first instruction.
+  //
+  // dc34-vault reads SAO_GPIO[..3] = [(PC,5), (PC,6), (PC,14)] once, early, and
+  // builds `bits |= 1 << i` for each pin reading HIGH (config.rs:510). Our IOX
+  // floats every input high, so an unstrapped badge reads 0b111 = 7 = None,
+  // which makes AttachState FactoryNew and the initial VaultMode FactoryTest —
+  // the factory self-test walkthrough, not the normal UI.
+  //
+  // Strapping ANY real type flips attach_state to FirstMate and the initial
+  // mode to Idle. Verified against the firmware with `badgetype`:
+  //   PC5 low -> bits 6 -> "badge type measured: Goon"
+  //   PC6 low -> bits 5 -> "badge type measured: Human"
+  //
+  // Set to null to leave the pins floating and get the factory-test flow back.
+  badgeType: "Human",
+  // bit index -> [port, pin]; port 2 = PC. Low pin = 0 bit.
+  badgeTypePins: [[2, 5], [2, 6], [2, 14]],
+  badgeTypeCodes: { Uber: 0, Other: 1, Community: 2, Village: 3, CtfContest: 4,
+                    Human: 5, Goon: 6, None: 7 },
   // Minimum EMULATED time a button must stay down before its release is
   // delivered. Measured with `shot --press`: a press spanning 10 ms of emulated
   // time gives dkpc pushes=2 pops=1 — the guest never consumes the second event
@@ -105,6 +124,11 @@ async function boot() {
   }
   if (manifest.entry !== undefined) wasm.emu_set_pc(E, manifest.entry);
 
+  // Strap the badge type before a single instruction executes: the vault
+  // samples these pins once and caches the answer, so setting them later has
+  // no effect at all.
+  applyBadgeType();
+
   // Debug handle. `wasm`/`E` are script-scoped `let`s, so they are invisible to
   // other scripts and to the console; tests and manual poking need a way in.
   window.baomulator = { get wasm() { return wasm; }, get E() { return E; },
@@ -118,6 +142,18 @@ async function boot() {
   if (window.BaoCam) window.BaoCam.attach(wasm, E);
   requestAnimationFrame(tick);
   setInterval(drainConsole, 250);
+}
+
+// Drive the SAO straps for CONFIG.badgeType. See the notes on `badgeType`.
+function applyBadgeType() {
+  const name = CONFIG.badgeType;
+  if (name === null || name === undefined) return;
+  const code = CONFIG.badgeTypeCodes[name];
+  if (code === undefined) { console.warn("unknown badgeType", name); return; }
+  if (typeof wasm.emu_set_pin !== "function") return;   // older module
+  CONFIG.badgeTypePins.forEach(([port, pin], i) => {
+    wasm.emu_set_pin(E, port, pin, ((code >> i) & 1) === 1);
+  });
 }
 
 function tick() {
@@ -306,6 +342,15 @@ function setupButtons() {
   });
   document.getElementById("power").addEventListener("click", () => location.reload());
   document.getElementById("runbox").addEventListener("change", (ev) => { running = ev.target.checked; });
+  // Zoom is presentation only: it scales the already-rendered canvas via CSS,
+  // so the emulator still draws 128x128 and image-rendering:pixelated keeps the
+  // pixels crisp rather than smoothing them.
+  const zoombox = document.getElementById("zoombox");
+  if (zoombox) {
+    const applyZoom = () => lcd.parentElement.classList.toggle("zoom", zoombox.checked);
+    zoombox.addEventListener("change", applyZoom);
+    applyZoom();   // honour a checked-by-default or browser-restored state
+  }
 }
 
 boot().catch((e) => { statusEl.textContent = "boot failed: " + e; });

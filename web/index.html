@@ -28,10 +28,15 @@
   #lcdwrap {
     position: absolute;
     top: 50%;           /* Moves top edge to the middle of the parent */
-    left: 50%;          /* Moves left edge to the middle of the parent */
     margin-top: 12px;
-    transform: translate(-50%, -50%); /* Offsets the child by its own half-width and half-height */
+    transform: translate(0%, -50%); /* Offsets the child by its own half-width and half-height */
+    transition: scale 0.5s ease-in-out;
   }
+  /* Zoom keeps the centring translate — a bare `scale(3)` would replace the
+     whole transform and drop it, shifting the screen off its cutout.
+     transform-origin is the top-left of the panel so it grows down/right from
+     where the unzoomed screen sits, rather than expanding around its middle. */
+  #lcdwrap.zoom { scale: 3; }
   #lcd { image-rendering:pixelated; background:#000; border-radius:8px;
          outline:2px solid #ff0; box-shadow:0 0 24px #ffffff10 inset; display:block; }
   #buttons { display:flex; gap:22px; align-items:center; justify-content: center; }
@@ -65,7 +70,7 @@
   .camstate.cam-denied, .camstate.cam-insecure, .camstate.cam-error,
   .camstate.cam-unsupported, .camstate.cam-nodevice, .camstate.cam-busy { color:#e8a0a0; }
   .camsub { font:11px/1.4 ui-monospace,monospace; color:#6c6c7a; margin-top:4px; }
-  #console { width:680px; max-width:94vw; height:220px; overflow:auto; white-space:pre-wrap;
+  #console { width:900px; max-width:94vw; height:220px; overflow:auto; white-space:pre-wrap;
              background:#07070a; color:#9f9; font:12px/1.35 ui-monospace,monospace;
              border:1px solid #2c2c38; border-radius:8px; padding:10px; margin-top:12px; }
   kbd { background:#26262f; border:1px solid #4a4a58; border-radius:4px; padding:0 5px;
@@ -96,6 +101,7 @@
   <label><input type="checkbox" id="runbox" checked> run</label>
   <span>keys: <kbd>↑</kbd><kbd>↓</kbd> rocker &middot; <kbd>S</kbd> select &middot;
         <kbd>←</kbd><kbd>→</kbd> &middot; <kbd>⏎</kbd> center</span>
+  <label><input type="checkbox" id="zoombox"> zoom </label>
 </div>
 <div id="status">booting…</div>
 <div id="console"></div>
