@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Baomulator camera self-test</title>
+<style>
+  body { background:#101014; color:#eee; font:13px/1.5 system-ui,sans-serif; padding:18px; }
+  #campanel { max-width:700px; border:1px solid #2c2c38; border-radius:8px; padding:10px; }
+  .camwrap { display:flex; gap:14px; }
+  canvas.campreview { width:160px; height:120px; image-rendering:pixelated; background:#000; }
+  .camrow button { background:#26262f; color:#eee; border:1px solid #4a4a58;
+                   border-radius:6px; padding:4px 10px; margin-right:6px; }
+  .camstate, .camsub { font:11px ui-monospace,monospace; color:#999; }
+  table { border-collapse:collapse; margin-top:14px; font:12px ui-monospace,monospace; }
+  td { border-bottom:1px solid #2c2c38; padding:3px 10px 3px 0; vertical-align:top; }
+  .ok { color:#7fd67f; } .bad { color:#ff8080; } .skip { color:#c8b060; }
+</style>
+</head>
+<body>
+<h3>camera self-test</h3>
+<p style="color:#888;max-width:700px">Exercises <code>web/camera.js</code> against a
+<em>mock</em> wasm module that implements the camera ABI, so the whole capture →
+UYVY → linear-memory path can be checked without the emulator (and without a
+webcam). Run headless with:<br>
+<code>python3 tools/wasmbench.py --browser /snap/bin/firefox --headless --fake-webcam --page camtest.html --no-record</code></p>
+<div id="campanel"></div>
+<table id="out"></table>
+<script src="camera.js"></script>
+<script>
+const W = BaoCam.config.width, H = BaoCam.config.height, LEN = W * H * 2;
+const results = [];
+const out = document.getElementById("out");
+
+function record(name, ok, info) {
+  results.push({ name, ok, info: info === undefined ? "" : String(info) });
+  const tr = out.insertRow();
+  const verdict = ok === "skip" ? "SKIP" : ok ? "ok" : "FAIL";
+  tr.insertCell().innerHTML =
+    `<span class="${ok === "skip" ? "skip" : ok ? "ok" : "bad"}">${verdict}</span>`;
+  tr.insertCell().textContent = name;
+  tr.insertCell().textContent = info === undefined ? "" : String(info);
+}
+const check = (name, cond, info) => record(name, !!cond, info);
+
+// ---- mock emulator: same exports, real linear memory ----
+const mock = (() => {
+  const memory = new WebAssembly.Memory({ initial: 8 });   // 512 KiB
+  let brk = 64, live = 0;
+  const m = {
+    memory,
+    active: false,
+    frames: 0, lastW: 0, lastH: 0, lastPtr: 0, lastBytes: null,
+    emu_alloc(n) { const p = (brk + 15) & ~15; brk = p + n; live++; m.allocs = (m.allocs || 0) + 1; return p; },
+    emu_free(p, n) { live--; m.frees = (m.frees || 0) + 1; },
+    liveAllocs: () => live,
+    emu_camera_active(_e) { return m.active; },
+    emu_camera_frame(_e, ptr, w, h) {
+      if (!m.active) return false;
+      // fresh view: the buffer may have been detached by a memory.grow
+      m.lastBytes = new Uint8Array(memory.buffer.slice(ptr, ptr + w * h * 2));
+      m.lastW = w; m.lastH = h; m.lastPtr = ptr; m.frames++;
+      return true;
+    },
+  };
+  return m;
+})();
+
+// ---- 1. RGBA -> UYVY conversion ----
+function convTest() {
+  // 4 pixels: white, black, pure red, pure green
+  const rgba = new Uint8ClampedArray([
+    255,255,255,255,   0,0,0,255,
+    255,0,0,255,       0,255,0,255,
+  ]);
+  const buf = new ArrayBuffer(8);
+  const u8 = new Uint8Array(buf), u32 = new Uint32Array(buf);
+  BaoCam._rgbaToUyvy(rgba, 4, 1, u8, u32);
+  // (77R+150G+29B)>>8: white 255, black 0, red 76, green 149
+  check("luma: white/black/red/green = 255/0/76/149",
+        u8[1] === 255 && u8[3] === 0 && u8[5] === 76 && u8[7] === 149,
+        [u8[1], u8[3], u8[5], u8[7]].join(","));
+  check("UYVY layout: luma in odd bytes, chroma neutral 0x80 in even",
+        u8[0] === 0x80 && u8[2] === 0x80 && u8[4] === 0x80 && u8[6] === 0x80,
+        [u8[0], u8[2], u8[4], u8[6]].map((v) => v.toString(16)).join(","));
+
+  // word path (Uint32Array) and byte path must agree bit for bit
+  const n = 64;
+  const rnd = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < rnd.length; i++) rnd[i] = (i * 37 + (i >> 3) * 11) & 255;
+  const a = new ArrayBuffer(n * 2), b = new ArrayBuffer(n * 2);
+  BaoCam._rgbaToUyvy(rnd, n, 1, new Uint8Array(a), new Uint32Array(a));
+  BaoCam._rgbaToUyvy(rnd, n, 1, new Uint8Array(b), null);   // forced byte path
+  let same = true;
+  const A = new Uint8Array(a), B = new Uint8Array(b);
+  for (let i = 0; i < A.length; i++) if (A[i] !== B[i]) { same = false; break; }
+  check("word-at-a-time and byte-at-a-time paths agree", same);
+}
+
+// ---- 2. still image + push into (mock) linear memory ----
+async function stillTest() {
+  BaoCam.attach(mock, 0);
+  check("ABI feature-detected on the mock",
+        BaoCam.stats().haveFrameAbi && BaoCam.stats().haveActiveAbi);
+
+  const ok = await BaoCam.useBuiltin();
+  check("built-in QR target loads (qr-test.png)", ok, BaoCam.stats().sourceLabel);
+  if (!ok) return;
+
+  const stage = BaoCam._stage();
+  check("staged frame is w*h*2 bytes of UYVY", stage.length === LEN, stage.length);
+  let dark = 0, light = 0, min = 255, max = 0;
+  for (let i = 1; i < stage.length; i += 2) {
+    const y = stage[i];
+    if (y < 64) dark++; else if (y > 192) light++;
+    if (y < min) min = y;
+    if (y > max) max = y;
+  }
+  check("QR target converts to a bimodal luma image",
+        min < 32 && max > 224 && dark > 5000 && light > 20000,
+        `min=${min} max=${max} dark=${dark} light=${light}`);
+
+  // guest not capturing -> nothing is pushed
+  mock.active = false;
+  const before = mock.frames;
+  for (let i = 0; i < 5; i++) BaoCam.pump();
+  check("no frames pushed while emu_camera_active() is false",
+        mock.frames === before, `frames=${mock.frames}`);
+
+  // guest capturing -> frames arrive, correctly sized, byte-identical
+  mock.active = true;
+  BaoCam.pump();
+  check("frame reaches the emulator with the sensor geometry",
+        mock.frames === before + 1 && mock.lastW === W && mock.lastH === H,
+        `${mock.lastW}x${mock.lastH}`);
+  let identical = mock.lastBytes && mock.lastBytes.length === LEN;
+  if (identical) {
+    for (let i = 0; i < LEN; i++) {
+      if (mock.lastBytes[i] !== stage[i]) { identical = false; break; }
+    }
+  }
+  check("bytes in linear memory match the staged frame exactly", identical);
+
+  // the buffer must be allocated ONCE and reused across frames
+  const allocsBefore = mock.allocs, ptr = mock.lastPtr;
+  for (let i = 0; i < 30; i++) BaoCam.pump();
+  check("wasm buffer allocated once and reused (no per-frame churn)",
+        mock.allocs === allocsBefore && mock.lastPtr === ptr,
+        `allocs=${mock.allocs} ptr=${ptr}`);
+
+  // growing linear memory detaches every view taken before it; the push path
+  // must take a fresh one each time or this throws / writes nowhere.
+  mock.memory.grow(1);
+  const f = mock.frames;
+  let threw = "";
+  try { BaoCam.pump(); } catch (e) { threw = String(e); }
+  check("survives a memory.grow between frames (views are re-taken)",
+        !threw && mock.frames === f + 1, threw);
+
+  BaoCam.stop();
+  check("stop() releases the wasm buffer", mock.liveAllocs() === 0,
+        `live=${mock.liveAllocs()}`);
+}
+
+// ---- 3. live webcam (fake device under headless Firefox) ----
+async function webcamTest() {
+  record("secure context", window.isSecureContext ? true : "skip",
+         `isSecureContext=${window.isSecureContext} origin=${location.origin}`);
+  const has = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  record("getUserMedia available", has ? true : "skip", has ? "" : "not exposed on this origin");
+  if (!has) return;
+
+  await BaoCam.startWebcam();
+  const st = BaoCam.state;
+  if (st !== "streaming") {
+    // No camera / denied is a legitimate environment, not a code failure.
+    record("webcam stream", "skip", "state=" + st);
+    return;
+  }
+  record("webcam stream", true, BaoCam.stats().sourceLabel);
+  mock.active = true;
+  const seen = [];
+  for (let n = 0; n < 40 && seen.length < 2; n++) {
+    await new Promise((r) => setTimeout(r, 50));
+    const f = mock.frames;
+    BaoCam.pump();
+    if (mock.frames > f) {
+      let sum = 0;
+      for (let i = 1; i < LEN; i += 2) sum += mock.lastBytes[i];
+      seen.push(sum / (LEN / 2));
+    }
+  }
+  check("webcam frames converted and pushed", seen.length >= 1,
+        "mean luma " + seen.map((v) => v.toFixed(1)).join(", "));
+  check("frame is not a flat/blank image",
+        seen.length >= 1 && seen[0] > 1 && seen[0] < 254, seen[0]);
+  BaoCam.stop();
+}
+
+// ---- 4. the real wasm module, if this build has the camera ABI ----
+// `?wasm=` (which tools/wasmbench.py already passes) selects the module, so a
+// throwaway build with stubbed camera exports can be tested through exactly
+// this page: --wasm camstub.wasm.
+async function realModuleTest() {
+  const name = new URLSearchParams(location.search).get("wasm") || "baomulator.wasm";
+  let w;
+  try {
+    w = (await WebAssembly.instantiateStreaming(fetch(name), {})).instance.exports;
+  } catch (e) {
+    return record("real module loads (" + name + ")", false, e);
+  }
+  record("real module loads (" + name + ")", true);
+  const E = w.emu_new();
+  BaoCam.attach(w, E);
+  const has = typeof w.emu_camera_frame === "function";
+  const base = BaoCam.stats().pushed;
+  await BaoCam.useBuiltin();
+
+  if (!has) {
+    record("module exports emu_camera_frame", "skip",
+           "absent in this build — the page must degrade, not break");
+    let threw = "";
+    try { for (let i = 0; i < 3; i++) BaoCam.pump(); } catch (e) { threw = String(e); }
+    check("degrades gracefully without the camera exports",
+          !threw && BaoCam.stats().pushed === base, threw);
+    BaoCam.stop();
+    return;
+  }
+  record("module exports emu_camera_frame", true);
+
+  const stub = typeof w.emu_camera_stub_set_active === "function";
+  if (stub) w.emu_camera_stub_set_active(false);
+  const idle = BaoCam.stats().pushed;
+  for (let i = 0; i < 3; i++) BaoCam.pump();
+  record("gated by emu_camera_active on the real module",
+         typeof w.emu_camera_active === "function"
+           ? (w.emu_camera_active(E) ? "skip" : BaoCam.stats().pushed === idle)
+           : "skip",
+         "pushed=" + (BaoCam.stats().pushed - idle));
+
+  if (stub) w.emu_camera_stub_set_active(true);
+  const before = BaoCam.stats().pushed;
+  let threw = "";
+  try { BaoCam.pump(); } catch (e) { threw = String(e); }
+  const got = BaoCam.stats().pushed - before;
+  if (stub) {
+    check("frame accepted through the real extern \"C\" ABI", !threw && got === 1,
+          threw || ("pushed=" + got + " rejected=" + BaoCam.stats().rejected));
+    if (w.emu_camera_stub_dims) {
+      const d = w.emu_camera_stub_dims();   // (w << 32) | h, as a BigInt
+      check("module saw the sensor geometry",
+            Number(d >> 32n) === W && Number(d & 0xffffffffn) === H, String(d));
+    }
+    if (w.emu_camera_stub_luma) {
+      const stage = BaoCam._stage();
+      let sum = 0n;
+      for (let i = 1; i < stage.length; i += 2) sum += BigInt(stage[i]);
+      check("every luma byte arrived intact in linear memory",
+            w.emu_camera_stub_luma() === sum, String(sum));
+    }
+    // emu_run can grow linear memory; the push path must not be holding a
+    // stale (detached) view across it.
+    w.emu_run(E, 200000, 10);
+    const n2 = BaoCam.stats().pushed;
+    let threw2 = "";
+    try { BaoCam.pump(); } catch (e) { threw2 = String(e); }
+    check("frame still lands after emu_run has touched linear memory",
+          !threw2 && BaoCam.stats().pushed === n2 + 1, threw2);
+  } else {
+    // Real camera device, guest not in QR mode: only assert we did not throw.
+    record("frame offered to the real camera device", !threw,
+           threw || `pushed=${got} rejected=${BaoCam.stats().rejected} ` +
+                    `active=${w.emu_camera_active ? w.emu_camera_active(E) : "n/a"}`);
+  }
+  BaoCam.stop();
+}
+
+(async () => {
+  try {
+    convTest();
+    await stillTest();
+    await webcamTest();
+    await realModuleTest();
+  } catch (e) {
+    record("harness", false, (e && e.stack) || String(e));
+  }
+  const fail = results.filter((r) => r.ok === false).length;
+  const skip = results.filter((r) => r.ok === "skip").length;
+  const payload = {
+    camtest: true, pass: results.length - fail - skip, fail, skip,
+    tests: results, ua: navigator.userAgent,
+    isSecureContext: window.isSecureContext, origin: location.origin,
+  };
+  const p = new URLSearchParams(location.search).get("post");
+  if (p) {
+    fetch(p, { method: "POST", headers: { "content-type": "application/json" },
+               body: JSON.stringify(payload) });
+  }
+  document.title = fail ? `camera self-test: ${fail} FAILED` : "camera self-test: ok";
+})();
+</script>
+</body>
+</html>

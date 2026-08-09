@@ -2338,3 +2338,52 @@ blitted at ~10 px/module, plus an `emu_set_camera_frame` ABI so web/main.js can
 push a canvas/webcam frame. Frame pacing should be tick-driven (~33 ms/frame),
 not instant, or the QR search loop will run unbounded. Deliberately NOT built
 here — it is a new subsystem, not a bug fix.
+
+
+## 2026-08-09 — agent-CAMWEB: host webcam -> emulated sensor (browser side)
+
+The browser half of camera support. `web/camera.js` turns whatever the user
+picks — the host webcam, a dropped/selected image, or the built-in QR target —
+into UYVY frames at the sensor's 320x240 and pushes them over the ABI agreed
+with agent-CAMDEV:
+
+    emu_camera_frame(e, data: *const u8, w, h) -> bool    w*h*2 bytes, UYVY
+    emu_camera_active(e) -> bool                          guest is capturing
+
+Both are **feature-detected**. A build without them still loads the page; the
+panel says "this emulator build has no emu_camera_frame export" and the frames
+are converted and dropped.
+
+Decisions worth keeping:
+
+- **Luma is the whole job.** `Y = (77R + 150G + 29B) >> 8`, full 0..255 range
+  (not the 16..235 studio swing) because the guest thresholds the image looking
+  for QR modules. Chroma is written as a constant 0x80: bao_video reads only
+  bytes 1 and 3 of each UYVY word, so real U/V would be arithmetic nothing can
+  observe.
+- **Convert in JS memory, then one `.set()` into linear memory.** Converting
+  straight into the wasm heap is wrong twice: `emu_alloc` promises no alignment
+  (the Uint32Array fast path may not be constructible there), and `emu_run` can
+  grow memory, which *detaches* every view taken before the growth. The push
+  path therefore takes a fresh `Uint8Array` view every frame. There is a
+  regression test for exactly this (`memory.grow` between two frames).
+- **One buffer, allocated once** (153,600 B) and reused; freed on stop.
+- **Pacing is off the guest**, on its own ~30 fps timer: `emu_camera_active()`
+  is polled and nothing is captured while it is false, so `emu_run` never waits
+  on a frame and an idle badge costs no `getImageData`.
+- **Webcam is opt-in** — `getUserMedia` is never called on page load. Denied /
+  no-device / in-use are distinguished, and so is the one that actually bites:
+  `getUserMedia` does not exist at all on an insecure origin. `http://localhost`
+  and `127.0.0.1` are secure contexts, **a LAN IP is not**, so serving the page
+  to another machine kills the webcam button. The panel says so on the page.
+- **Still/file fallback + `web/qr-test.png`** (a real version-1 QR, 320x240,
+  generated once with segno) so the path is demonstrable with no hardware.
+
+`web/camtest.html` + `tools/wasmbench.py --fake-webcam --page camtest.html`
+drives all of it in a real browser: conversion vectors, buffer reuse, the
+`emu_camera_active` gate, the byte-exact copy into linear memory, a synthetic
+webcam, and finally the real module (`?wasm=` selects it) — which currently
+reports SKIP for the camera exports and asserts the page degrades instead. A
+throwaway build with stubbed camera exports (built outside the repo) took it to
+25/25 with the luma checksum verified on the wasm side, so the JS is known-good
+against the real extern "C" ABI, not just a mock.

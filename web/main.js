@@ -67,6 +67,10 @@ async function boot() {
   if (manifest.entry !== undefined) wasm.emu_set_pc(E, manifest.entry);
 
   setupButtons();
+  // Camera bridge (web/camera.js). It feature-detects the camera exports, so
+  // this is safe against an emulator build that has none, and it paces itself
+  // off `emu_camera_active` rather than off this loop.
+  if (window.BaoCam) window.BaoCam.attach(wasm, E);
   requestAnimationFrame(tick);
   setInterval(drainConsole, 250);
 }

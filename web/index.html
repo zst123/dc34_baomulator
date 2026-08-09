@@ -33,6 +33,23 @@
   #controls button { background:#26262f; color:var(--fg); border:1px solid #4a4a58;
                      border-radius:6px; padding:5px 14px; cursor:pointer; }
   #status { color:var(--dim); font:12px ui-monospace,monospace; margin-top:10px; }
+  #campanel { width:680px; max-width:94vw; margin-top:12px; padding:10px 12px;
+              border:1px solid #2c2c38; border-radius:8px; background:#15151b; }
+  #campanel.dragover { border-color:var(--accent); background:#1c1630; }
+  .camwrap { display:flex; gap:14px; align-items:flex-start; }
+  .camtext { flex:1; min-width:0; }
+  canvas.campreview { width:160px; height:120px; image-rendering:pixelated;
+                      background:#000; border-radius:6px; border:1px solid #2c2c38;
+                      flex:none; }
+  .camrow { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+  .camrow button { background:#26262f; color:var(--fg); border:1px solid #4a4a58;
+                   border-radius:6px; padding:5px 12px; cursor:pointer; font-size:13px; }
+  .camrow button:hover { border-color:var(--accent); }
+  .camstate { font:12px/1.4 ui-monospace,monospace; color:var(--dim); }
+  .camstate.cam-streaming, .camstate.cam-still { color:#7fd67f; }
+  .camstate.cam-denied, .camstate.cam-insecure, .camstate.cam-error,
+  .camstate.cam-unsupported, .camstate.cam-nodevice, .camstate.cam-busy { color:#e8a0a0; }
+  .camsub { font:11px/1.4 ui-monospace,monospace; color:#6c6c7a; margin-top:4px; }
   #console { width:680px; max-width:94vw; height:220px; overflow:auto; white-space:pre-wrap;
              background:#07070a; color:#9f9; font:12px/1.35 ui-monospace,monospace;
              border:1px solid #2c2c38; border-radius:8px; padding:10px; margin-top:12px; }
@@ -55,7 +72,9 @@
         <kbd>←</kbd><kbd>→</kbd> &middot; <kbd>⏎</kbd> center</span>
 </div>
 <div id="status">booting…</div>
+<div id="campanel"></div>
 <div id="console"></div>
+<script src="camera.js"></script>
 <script src="main.js"></script>
 </body>
 </html>
