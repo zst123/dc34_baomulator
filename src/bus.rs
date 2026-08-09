@@ -388,7 +388,27 @@ impl Machine {
     /// injection, tests driving `soc.dkpc`/`soc.irqarray` by hand — must call
     /// `irq_invalidate` afterwards or it can miss a wake-up.
     pub fn irq_pending(&mut self) -> u32 {
+        self.cam_service();
         self.soc.irq_pending()
+    }
+
+    /// Hand the camera port its next frame if the virtual clock says one is
+    /// due. Hung off `irq_pending` because that is the one thing the run loop
+    /// already polls on a fixed cadence (every 64 instructions) *and* the point
+    /// at which the resulting CAM_RX interrupt gets noticed — delivering a
+    /// frame anywhere else would just wait here anyway.
+    ///
+    /// When no capture is armed `cam_due` is a compare against `u64::MAX`, so
+    /// a machine that never touches the camera pays two loads per sample and
+    /// its timeline is bit-identical to one without this hook.
+    #[inline]
+    pub fn cam_service(&mut self) {
+        if !self.soc.cam_due() {
+            return;
+        }
+        let Machine { regions, soc, .. } = self;
+        soc.cam_deliver(regions);
+        self.drain_dma_writes();
     }
 
     /// Declare that a device's interrupt state may have been changed behind the

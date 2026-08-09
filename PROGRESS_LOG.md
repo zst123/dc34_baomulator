@@ -2338,3 +2338,155 @@ blitted at ~10 px/module, plus an `emu_set_camera_frame` ABI so web/main.js can
 push a canvas/webcam frame. Frame pacing should be tick-driven (~33 ms/frame),
 not instant, or the QR search loop will run unbounded. Deliberately NOT built
 here — it is a new subsystem, not a bug fix.
+
+## 2026-08-09 — agent-CAMDEV: the camera frame path, end to end
+
+### 1. The retry condition was the *frame*, not any register
+
+`Retrying camera start-up sequence N/3` does not appear in any source checkout
+we have (the shipped bao-video is ahead of all of them), so it had to be
+inferred from behaviour. It is **not** a register read-back check and not the
+`udma_busy()` spin: at `0x5010_f000` every read already returned 0, so
+`SADDR != 0` was false immediately and `capture_await()` fell straight through.
+What bao-video actually waits ~2.5 s for is the **CAM_RX interrupt** — its
+handler posts `GfxOpcode::CamIrq` to itself, and the main loop only re-arms
+`capture_async()` from there. No interrupt, no frame, no progress; three
+timeouts and it asks SYSCTRL for a reboot.
+
+So the fix is exactly one thing: something must DMA a frame into IFRAM and
+raise IRQARRAY8 line 8. Everything else (identity registers, slicing geometry)
+was already enough.
+
+### 2. `src/bus/devices/udma_cam.rs` — the capture port
+
+Register offsets straight out of `research/bao1x-utra.rs`
+(`utra::udma_camera`, word index × 4): RX_SADDR 0x00, RX_SIZE 0x04,
+RX_CFG 0x08, CAM_CFG_GLOB 0x20, CAM_CFG_LL 0x24, CAM_CFG_UR 0x28,
+CAM_CFG_SIZE 0x2c, CAM_CFG_FILTER 0x30, CAM_VSYNC_POLARITY 0x34.
+
+- **Arming.** `capture_async()` sets CFG_GLOB_EN (bit 31) then writes SADDR =
+  `0x5002_2000`, SIZE = `rows*cols*2`, CFG = `CFG_EN | CFG_SIZE_16`. The write
+  of RX_CFG with EN latches a frame deadline of `now + 33 ms` **off the virtual
+  clock**. Both GLOB_EN and a non-zero SIZE are required, so merely configuring
+  the port does nothing.
+- **Completion.** `udma_busy()` is `SADDR != 0`, so delivery zeroes SADDR/SIZE
+  and clears CFG_EN. `CFG_CLEAR` (bit 6 in the RTL, *not* bit 5 as the docs
+  say) aborts an armed capture.
+- **Geometry.** With FRAMESLICE_EN the width is `CFG_UR.x + 1 - CFG_LL.x` = 256;
+  without it, `CFG_SIZE >> 16` + 1 = 320. Height is `RX_SIZE/2 / width`.
+- **Pixels.** UYVY: chroma at even byte offsets, luma at odd — the order
+  bao-video's `(w >> 8) & 0xff` / `(w >> 24) & 0xff` reads out of `&[u32]`.
+- **IRQ.** `soc.irqarray[18]` (IRQARRAY8 @ 0xe001_6000) line 8, **pulsed**
+  high-then-low. IRQARRAY resets to all-edge (EV_EDGE_TRIGGERED = 0xffff) and
+  bao-video never reprograms it, so a held-high line would re-latch EV_PENDING
+  immediately after the handler's write-1-clear and storm.
+
+**Where the frame is delivered from.** `Soc::write32` owns the memory regions
+but the guest polls with *reads*, so the transfer cannot hang off a write.
+`Machine::irq_pending()` calls `cam_service()` instead: it is the one thing the
+run loop already samples on a fixed cadence (every 64 instructions) *and* the
+point where the resulting interrupt is noticed. When nothing is armed the
+deadline is `u64::MAX`, so the cost is two loads and a compare and the timeline
+of a boot that never touches the camera is bit-identical — which is why the
+golden md5 is unchanged.
+
+### 3. The built-in image is a real QR code, generated not pasted
+
+`src/bus/devices/cam_pattern.rs` encodes a version-1, EC level L, byte-mode
+symbol (`test://baomulator` — exactly the 17-byte capacity) and renders it at
+8 px/module with a 4-module quiet zone. Deterministic, no webcam, no blob.
+
+Two things about this were only discoverable by running the firmware:
+
+- **bao-video needs *exactly three* finder candidates.** Its `qr::find_finders`
+  scans rows then columns for a 1:1:3:1:1 run and intersects them; a data
+  region that grows a fourth crossing gives `candidates.len() == 4` and the
+  decoder is never called — completely silently, because everything in that
+  path is `log::debug!` or drawn on the OLED. `tests/camera_frame.rs` now ports
+  that search as an oracle so this is a millisecond test, not a 4e9-instruction
+  boot.
+- **Transposed format-info placement fails as `DataEcc`, not as a format
+  error.** The 30 format cells are symmetric about the main diagonal, so
+  writing `(8, i)` where the spec wants `(i, 8)` reserves the *same* cells,
+  leaves the data layout identical, and still detects and still resolves a
+  grid — the decoder just reads the wrong mask and then fails Reed-Solomon.
+  bao-video reports that as a bare `INFO:bao_video: DataEcc`, which was the
+  only clue. `format_cells()` is now the single source of truth for both the
+  reservation and the write-back.
+
+The RS parity was checked against the spec: the degree-7 generator comes out as
+α^{87,229,146,149,238,102,21}, which is ISO/IEC 18004 Annex A verbatim.
+
+### 4. The host ABI (agreed with agent-CAMWEB)
+
+```rust
+bool     emu_camera_frame(Emulator*, const u8 *data, u32 w, u32 h); // UYVY
+bool     emu_camera_active(Emulator*);
+u64      emu_camera_frames(Emulator*);   // instrumentation
+void     emu_camera_clear(Emulator*);    // back to the built-in image
+```
+
+Pushes are asynchronous and decoupled from capture: the model latches the most
+recent frame and nearest-neighbour rescales it to whatever the guest has
+configured, so the host can push its webcam's native size at its own rate.
+`emu_camera_active` stays true across the gap between a frame completing and
+bao-video re-arming (500 ms grace) so it does not flap at 30 Hz.
+
+### 5. Harness
+
+`src/bin/camshot.rs`: boots, presses Center, optionally pushes a PGM through
+`emu_camera_frame`, and reports frames DMA'd, the `emu_camera_active`
+transitions, and the camera console milestones. Exits non-zero if no frame was
+delivered or the retry/reboot path was entered, so it is usable as a gate.
+`--out DIR` writes the luma plane the guest actually received as a PGM.
+
+### 6. Result: the badge scans the QR and the vault consumes it
+
+`camshot 3.5G 5.5G`, no webcam, built-in image only:
+
+```
+[  3500000000 insn / 132289590 us] >>> PRESS Center
+[  3872200000 insn / 136302919 us] INFO:bao_video: warmed up decoder with Ver1
+[  3875800000 insn / 136359000 us] INFO:bao_video: Camera pid 2155, mid 78
+[  3912600000 insn / 137126964 us] INFO:bao_video: 320x240 resolution setup with 256x240 slicing
+[  3913400000 insn / 137134964 us] emu_camera_active -> true
+[  3982400000 insn / 137824964 us] emu_camera_active -> false
+[  4262000000 insn / 140620964 us] INFO:bao_video: _|TT|_test://baomulator,_|TE|_
+[  4297000000 insn / 140970964 us] INFO:dc34_vault::actions: QR code metadata:
+                                     MetaData { version: Version(1), ecc_level: 1, mask: 3 }
+[  4301200000 insn / 141012964 us] INFO:dc34_vault::actions: got qr data: test://baomulator,
+                                     mode: FactoryTest
+[  4362600000 insn / 141718813 us] INFO:dc34_vault: mode: FactoryTest, s: test://baomulator
+```
+
+`rqrr` reports back exactly what was encoded — version 1, ECC level L, mask 3 —
+and **2 frames** were enough: it decoded on the second. No
+`Retrying camera start-up sequence`, no `Couldn't start camera`, no SYSCTRL
+reset. The 1.19e9-instruction / 13.7 s dead end is now a 349 M-instruction /
+3.5 s scan (measured from `320x240 resolution setup` to the decode), and
+`MiddleScan` — the terminal state of the walkthrough — is reachable.
+
+### 7. Verification
+
+- `boot_test 3000000000` md5 **`20dea3a9d707e0f50b7e622a933a8fcb`**, unchanged.
+  Expected: `cam_due()` is `now >= u64::MAX` until the guest arms a capture, so
+  a boot that never presses Center is bit-identical.
+- `cargo test` / `cargo test --release`: 35 -> 51 passed, 0 failed (16 new in
+  `tests/camera_frame.rs`).
+- `python3 tools/rv32diff.py | difftest`: 8000 cases, 0 mismatches.
+- `cargo build --release --target wasm32-unknown-unknown`: clean;
+  `web/baomulator.wasm` rebuilt and committed.
+- `camshot` exits 0.
+
+### 8. Still open
+
+- **Chroma is synthetic.** `emu_camera_frame` takes real UYVY and the model
+  keeps both planes, but the built-in image writes a flat 0x80 chroma. Nothing
+  in bao-video looks at it; a colour preview would need real U/V.
+- **No frame drop / continuous mode.** `CFG_CONTINUOUS` and CFG_GLOB's
+  FRAMEDROP fields are stored and ignored; the driver never uses them.
+- **The 33 ms cadence is a constant**, not derived from the PWM MCLK the
+  firmware starts for the sensor. If a future firmware paces itself off the
+  real frame rate this will need to follow the clock.
+- **`hal.set_preemption(false)`** around acquisition is still whatever the
+  hal-service model does with it; it did not need to be modelled for this.

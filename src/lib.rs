@@ -229,6 +229,56 @@ pub extern "C" fn emu_get_pin(e: *mut Emulator, port: u32, bit: u32) -> bool {
     pins >> (bit & 15) & 1 == 1
 }
 
+/// Push one camera frame. `data` points to `w * h * 2` bytes of **UYVY**
+/// (byte order U Y0 V Y1 — luma in the odd offsets, which is the order the
+/// badge's GC2145 delivers into IFRAM). The model latches the frame and
+/// rescales/crops it to whatever resolution the guest has the capture port
+/// configured for, so the host can push its webcam's native size.
+///
+/// Returns false if the size is unusable (a zero dimension, or fewer than
+/// `w * h * 2` bytes). Pushing is decoupled from capture: frames may arrive at
+/// any rate, the most recent one wins, and the device DMAs at its own ~33 ms
+/// cadence. Until the first push the built-in QR test image is used, so the
+/// native harnesses and KATs work with no webcam at all.
+#[no_mangle]
+pub extern "C" fn emu_camera_frame(e: *mut Emulator, data: *const u8, w: u32, h: u32) -> bool {
+    if data.is_null() || w == 0 || h == 0 {
+        return false;
+    }
+    let need = match (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(2)) {
+        Some(n) => n,
+        None => return false,
+    };
+    let e = unsafe { &mut *e };
+    let buf = unsafe { core::slice::from_raw_parts(data, need) };
+    e.mach.soc.cam.push_host_frame(buf, w, h)
+}
+
+/// True while the guest has the camera enabled and is taking frames, so the
+/// host can start the webcam on demand and stop it (and stop burning CPU on
+/// `emu_camera_frame`) when nothing wants images.
+///
+/// Stays true across the short gap between one frame completing and bao-video
+/// re-arming from its CamIrq handler, so it does not flap at the frame rate.
+#[no_mangle]
+pub extern "C" fn emu_camera_active(e: *mut Emulator) -> bool {
+    let e = unsafe { &mut *e };
+    let now = e.mach.time_ns();
+    e.mach.soc.cam.active(now)
+}
+
+/// Number of frames the capture port has DMA'd since reset (harnesses/tests).
+#[no_mangle]
+pub extern "C" fn emu_camera_frames(e: *mut Emulator) -> u64 {
+    unsafe { &*e }.mach.soc.cam.frames
+}
+
+/// Drop any host-pushed frame, so the built-in QR test image takes over again.
+#[no_mangle]
+pub extern "C" fn emu_camera_clear(e: *mut Emulator) {
+    unsafe { &mut *e }.mach.soc.cam.clear_host_frame();
+}
+
 /// Run up to `max_insns` instructions, advancing virtual time by
 /// `ns_per_insn` nanoseconds each. Fast-forwards the clock while the CPU
 /// sleeps in WFI. Returns 1 if the CPU ended the slice asleep, else 0.

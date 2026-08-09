@@ -27,6 +27,7 @@ pub struct Soc {
     pub udc: Udc,
     pub i2c: [UdmaI2c; 4],
     pub adc: UdmaAdc,
+    pub cam: UdmaCam,
     pub bio: crate::bus::devices::bio::Bio,
     pub flash: SpiFlash,
     pub spiram: SpiRam,
@@ -119,6 +120,7 @@ pub const SYSCTRL_BASE: u32 = 0x4004_0000;
 pub const UDMA_CTRL_BASE: u32 = 0x5010_0000;
 pub const UDMA_UART_BASE: u32 = 0x5010_1000;
 pub const SPIM_BASE: u32 = 0x5010_5000;
+pub const UDMA_CAM_BASE: u32 = 0x5010_f000;
 pub const COREUSER_BASE: u32 = 0xe000_2000;
 pub const MAILBOX_BASE: u32 = 0xe001_8000;
 pub const SUSRES_BASE: u32 = 0xe000_1000;
@@ -161,6 +163,7 @@ impl Soc {
             udc: Udc::new(),
             i2c: core::array::from_fn(|i| UdmaI2c::new(i as u8)),
             adc: UdmaAdc::new(),
+            cam: UdmaCam::new(),
             bio: crate::bus::devices::bio::Bio::new(),
             flash: SpiFlash::new(),
             spiram: SpiRam::new(),
@@ -360,6 +363,9 @@ impl Soc {
             a if a >= 0x5010_9000 && a < 0x5010_9000 + 4 * 0x1000 => {
                 self.i2c[((a - 0x5010_9000) / 0x1000) as usize].read((a - 0x5010_9000) % 0x1000)
             }
+            a if a >= UDMA_CAM_BASE && a < UDMA_CAM_BASE + 0x1000 => {
+                self.cam.read(a - UDMA_CAM_BASE)
+            }
             a if a >= 0x5011_4000 && a < 0x5011_4000 + 0x1000 => self.adc.read(a - 0x5011_4000),
             a if a >= 0x5012_4000 && a < 0x5012_4000 + 0xc000 => {
                 let v = self.bio.read(a);
@@ -454,6 +460,10 @@ impl Soc {
                 let ch = ((a - 0x5010_9000) / 0x1000) as usize;
                 self.i2c[ch].write((a - 0x5010_9000) % 0x1000, val);
                 self.i2c[ch].complete();
+            }
+            a if a >= UDMA_CAM_BASE && a < UDMA_CAM_BASE + 0x1000 => {
+                let now = self.settled_ns + self.pend_ns;
+                self.cam.write(a - UDMA_CAM_BASE, val, now)
             }
             a if a >= 0x5011_4000 && a < 0x5011_4000 + 0x1000 => {
                 self.adc.write(a - 0x5011_4000, val)
@@ -690,6 +700,39 @@ impl Soc {
         p |= self.susres.irq_pending() & (1 << 21);
         p |= self.mailbox.irq_pending() & (1 << 22);
         p | (self.timer0.irq_pending() & (1 << 30))
+    }
+
+    // ---- camera frame path ----
+
+    /// The camera port has a capture armed whose frame time has arrived.
+    ///
+    /// Deliberately cheap and settle-free: it is polled on the same cadence as
+    /// `irq_pending` (every 64 instructions), and when no capture is armed
+    /// `due_ns` is `u64::MAX` so this is two loads and a compare. `time_ns` is
+    /// exact whether or not the peripherals have been settled, so no settle is
+    /// needed to decide.
+    #[inline]
+    pub fn cam_due(&self) -> bool {
+        self.cam.due(self.time_ns())
+    }
+
+    /// DMA the armed frame into memory and pulse IRQARRAY8's CAM_RX line.
+    ///
+    /// The line is pulsed rather than held: IRQARRAY resets to all-edge
+    /// (EV_EDGE_TRIGGERED = 0xffff) and bao-video never reprograms it, so the
+    /// rising edge latches EV_PENDING and the falling edge re-arms the next
+    /// one. Holding it high would re-latch immediately after the handler's
+    /// write-1-clear and storm.
+    pub fn cam_deliver(&mut self, mem: &mut Vec<MemRegion>) {
+        self.settle();
+        let now = self.settled_ns;
+        if let Some((lo, hi)) = self.cam.deliver(mem, now) {
+            self.dma_note(lo);
+            self.dma_note(hi);
+        }
+        self.irqarray[udma_cam::CAM_IRQ_ARRAY].set_line(udma_cam::CAM_RX_IRQ_LINE, true);
+        self.irqarray[udma_cam::CAM_IRQ_ARRAY].set_line(udma_cam::CAM_RX_IRQ_LINE, false);
+        self.irq_invalidate();
     }
 
     // ---- UDMA execution ----
