@@ -62,7 +62,7 @@ const CONFIG = {
   // any busy stretch (~0.135x in a browser), so a normal 100 ms click can span
   // barely 13 ms of emulated time and vanish. Holding for a minimum emulated
   // duration makes input independent of how fast the host happens to be.
-  minKeyHoldNs: 60e6,   // 60 ms emulated, ~1.5x the measured threshold
+  minKeyHoldNs: 100e6,  // 100 ms emulated, ~2.5x the measured threshold
   // Cap on how much lost time may be made up in one frame. Without it, a
   // backgrounded tab (rAF stops firing) returns owing minutes of emulated time
   // and sprints to repay it, which is the very behaviour being fixed.
