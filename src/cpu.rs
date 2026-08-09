@@ -892,11 +892,37 @@ impl Cpu {
                 let merged = self.csr[CSR_MIP]
                     | (mip_ext & ((1 << IRQ_M_TIMER) | (1 << IRQ_M_EXT) | (1 << IRQ_S_EXT)));
                 if merged & self.csr[CSR_MIE] == 0 {
+                    // Asleep with nothing pending. Skip to the instant a device
+                    // could actually raise a line, rather than creeping forward
+                    // in arbitrary 2048-instruction lumps.
+                    //
+                    // The old `tick(ns * 2048)` had two problems. It overshot:
+                    // a 20.48 us quantum means a timer whose deadline falls
+                    // inside it fires up to 20 us late, every time. And the
+                    // quantum was invented, not derived — it existed only to
+                    // stop an idle core burning host CPU at 10 ns a step.
+                    //
+                    // `next_irq_dt` is exact: only TICKTIMER and TIMER0 have
+                    // time-driven interrupt outputs (see Soc::irq_cache), so
+                    // nothing else can wake the core while it sits here. Jump
+                    // exactly to the earlier of the two and let the caller
+                    // re-sample: `mip_ext` is fixed for this call, so we must
+                    // return for the wake-up to be seen.
+                    //
+                    // u64::MAX means nothing is armed and no amount of elapsed
+                    // time can wake the core — only host input or an MMIO write
+                    // can. Fall back to the old quantum there; it is bounded
+                    // work, and the browser paces wall-clock time separately.
+                    let dt = mach.next_irq_dt();
                     self.instret += 1;
                     n += 1;
-                    mach.tick(ns * 2048);
                     asleep = 1;
-                    continue;
+                    if dt == u64::MAX {
+                        mach.tick(ns * 2048);
+                        continue;
+                    }
+                    mach.tick(dt.max(ns));
+                    break;
                 }
                 self.wfi = false;
             }

@@ -414,6 +414,13 @@ impl Machine {
     /// Declare that a device's interrupt state may have been changed behind the
     /// bus's back, so the next `irq_pending` must recompute. See `Soc::irq_cache`.
     #[inline]
+    /// Nanoseconds until a device could next raise an interrupt by itself.
+    /// `u64::MAX` = nothing is armed. See `Soc::next_irq_dt`.
+    #[inline]
+    pub fn next_irq_dt(&self) -> u64 {
+        self.soc.next_irq_dt()
+    }
+
     pub fn irq_invalidate(&mut self) {
         self.soc.irq_invalidate();
     }

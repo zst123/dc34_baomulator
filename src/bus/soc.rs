@@ -660,6 +660,21 @@ impl Soc {
     /// 21=susres, 22=mailbox, 30=timer0.
     ///
     /// Memoized; see `irq_cache` for why that is exact.
+    /// Nanoseconds until a device could next change an interrupt line on its
+    /// own, i.e. without the guest touching anything. `u64::MAX` = never.
+    ///
+    /// This is `irq_deadline` (see `irq_cache`) expressed as a delta, and it is
+    /// exactly what a sleeping core should skip to: only TICKTIMER and TIMER0
+    /// have time-driven outputs, so nothing else can wake the CPU while it
+    /// sits in WFI.
+    #[inline]
+    pub fn next_irq_dt(&self) -> u64 {
+        if self.irq_deadline == u64::MAX {
+            return u64::MAX;
+        }
+        self.irq_deadline.saturating_sub(self.time_ns())
+    }
+
     #[inline]
     pub fn irq_pending(&mut self) -> u32 {
         if !self.irq_dirty && self.time_ns() < self.irq_deadline {
