@@ -2538,3 +2538,49 @@ reset. The 1.19e9-instruction / 13.7 s dead end is now a 349 M-instruction /
   real frame rate this will need to follow the clock.
 - **`hal.set_preemption(false)`** around acquisition is still whatever the
   hal-service model does with it; it did not need to be modelled for this.
+
+## 2026-08-09 — crash.txt: the QR crash is the FIRMWARE's, not ours
+
+Reported as "using test_qr_code.png falls into a fatal runtime error". Diagnosed
+from the user's `crash.txt`; no emulator defect involved.
+
+```
+INFO:dc34_vault: mode: GeneScan, s: 7F9 /E-XUZ 6G5CSFW-XP88A:VQ/86VXTZS3LPC6O3
+thread 'main' (1) panicked at src/main.rs:637:98:
+called `Option::unwrap()` on a `None` value
+fatal runtime error: failed to initiate panic, error 5, aborting
+PROGRAM HALT: CPU Exception on PID 13: Illegal instruction 0x00000000 at 0x00110ffe
+```
+
+**Chain, all of it guest-side:**
+1. The payload is valid base45 and its decoded bytes carry `DC34_HEADER`, so
+   dc34-vault `main.rs:624` takes the gene-exchange branch — this IS a DC34 gene
+   QR, not a random one.
+2. `main.rs:637` col 98 is `get_padded_gamete().unwrap()`. `config.rs:338`
+   returns `None` when `gene_cache` is `None`, i.e. on a badge that has not
+   generated its own gene. Unwrap on None -> panic.
+3. `error 5` is the unwinder's `_URC_END_OF_STACK`: no handler found, so
+   `abort()`.
+4. `abort()` emits `unimp` = the all-zero word, which RISC-V defines as illegal.
+   Our CPU trapped it correctly; the "Unrecognized exception" and "PROGRAM HALT"
+   lines are the guest KERNEL's output, not the emulator's.
+
+So every stage is faithful emulation of a firmware bug: dc34-vault unwraps a
+config value that is unset until the user creates a gene.
+
+**Why it never reproduced here:** my repros ran with the vault in
+`VaultMode::FactoryTest` (all IOX inputs high -> `BadgeType::None` ->
+`FactoryNew`), where `HandleQr` takes a different arm entirely. The user's badge
+was in `GeneScan`. Two native runs and a full headless-browser run all decoded
+the same image with zero panics — the mode, not the image, was the missing
+ingredient. **Lesson: "same input" is not the same test if the guest is in a
+different state; reproduce the STATE, not just the stimulus.**
+
+Second latent panic one line up, not hit here: `main.rs:624` slices
+`data[..DC34_HEADER.len()]` before checking `data.len()`, so a short base45
+payload panics on the slice instead.
+
+Nothing to fix on our side. Documented in USAGE.md with the workaround (create a
+gene first). The three camera defects found while chasing this — the "cover"
+crop that mangled QR codes, the `.min()` precedence bug and the `w*h*2` overflow
+— were real and are fixed in d5995a1.

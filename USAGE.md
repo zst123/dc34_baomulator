@@ -250,6 +250,40 @@ Section breakdown, function sizes resolved through the name section, which
 post-MVP wasm features the codegen actually emitted, and an opcode histogram for
 a named function. No wabt or binaryen needed.
 
+## Known firmware crash: scanning a gene QR before you have a gene
+
+Scanning another badge's **gene QR** while the vault is in `GeneScan` mode
+crashes the badge if your own gene has not been created yet:
+
+```
+INFO:dc34_vault: mode: GeneScan, s: 7F9 /E-XUZ 6G5CSFW-XP88A:VQ/86VXTZS3LPC6O3
+PANIC in PID 13:
+thread 'main' (1) panicked at src/main.rs:637:98:
+called `Option::unwrap()` on a `None` value
+fatal runtime error: failed to initiate panic, error 5, aborting
+PROGRAM HALT: CPU Exception on PID 13: Illegal instruction 0x00000000 at 0x00110ffe
+```
+
+**This is the badge firmware's bug, not the emulator's.** dc34-vault
+`main.rs:637` does `global_config.lock().unwrap().get_padded_gamete().unwrap()`,
+and `get_padded_gamete()` (config.rs:338) returns `None` whenever `gene_cache`
+is `None` — which is the state of a badge that has not generated a gene. The
+payload decodes as base45 and carries `DC34_HEADER`, so it reaches the exchange
+path and unwraps a value that was never set.
+
+Every line after the panic is also correct behaviour: `error 5` is the
+unwinder's `_URC_END_OF_STACK` (no handler found, so `abort()`), and the
+"illegal instruction 0x00000000" is `unimp` — the all-zero word RISC-V defines
+as an illegal instruction and which Rust's `abort()` emits deliberately. The
+PANIC and PROGRAM HALT text comes from the *guest's* Xous kernel, not from us.
+
+**Workaround: create your own gene first**, then scan. Or scan something that is
+not a DC34 gene QR.
+
+Note the same code has a second latent panic one line up: `data[..DC34_HEADER
+.len()]` slices before checking `data.len()`, so a short base45 payload panics
+there instead.
+
 ## Troubleshooting
 
 - **Blank page / wasm errors** — you opened `file://`; use `./serve.sh`.
