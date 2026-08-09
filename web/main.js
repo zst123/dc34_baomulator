@@ -51,6 +51,18 @@ const CONFIG = {
   // 350 MHz part during any busy stretch and must never be throttled for that.
   // Only the getting-ahead case is clamped.
   paceRealtime: true,
+  // Minimum EMULATED time a button must stay down before its release is
+  // delivered. Measured with `shot --press`: a press spanning 10 ms of emulated
+  // time gives dkpc pushes=2 pops=1 — the guest never consumes the second event
+  // — while 40 ms and above give pushes=2 pops=2. The guest samples the key
+  // matrix periodically, so a press that does not survive a scan is simply not
+  // seen.
+  //
+  // Wall time is the wrong unit here. The emulator runs BELOW real time during
+  // any busy stretch (~0.135x in a browser), so a normal 100 ms click can span
+  // barely 13 ms of emulated time and vanish. Holding for a minimum emulated
+  // duration makes input independent of how fast the host happens to be.
+  minKeyHoldNs: 60e6,   // 60 ms emulated, ~1.5x the measured threshold
   // Cap on how much lost time may be made up in one frame. Without it, a
   // backgrounded tab (rAF stops firing) returns owing minutes of emulated time
   // and sprints to repay it, which is the very behaviour being fixed.
@@ -65,6 +77,10 @@ let insnsPerMs = 0;        // observed emulation throughput
 let sliceInsns = 50_000;   // retuned every frame from `insnsPerMs`
 let lastFrameT = 0;        // performance.now() of the previous frame
 let paceTargetNs = 0;      // absolute emulated ns the pacer is aiming at
+// Per-button deferred releases: emulated-ns timestamp at which a release that
+// arrived too early becomes due. null = nothing pending for that button.
+const releaseDueNs = new Array(6).fill(null);
+const pressedAtNs = new Array(6).fill(0);
 let consoleText = "";      // mirror of the console DOM, kept bounded
 const statusEl = document.getElementById("status");
 const consoleEl = document.getElementById("console");
@@ -149,11 +165,50 @@ function tick() {
   paintAndSchedule();
 }
 
+// Drive a badge button, guaranteeing a minimum EMULATED hold.
+//
+// A release that arrives before `minKeyHoldNs` of emulated time has passed is
+// deferred rather than dropped: the guest keeps seeing the key down until the
+// hold is satisfied, then `flushDueReleases` lets go. Pressing the same button
+// again cancels any pending release for it, so a fast double-tap still produces
+// two distinct presses instead of merging.
+function pressButton(i, down) {
+  const nowNs = Number(wasm.emu_time_ns(E));
+  if (down) {
+    releaseDueNs[i] = null;
+    pressedAtNs[i] = nowNs;
+    wasm.emu_set_button(E, i, true);
+    return;
+  }
+  const heldNs = nowNs - (pressedAtNs[i] ?? nowNs);
+  if (heldNs >= CONFIG.minKeyHoldNs) {
+    wasm.emu_set_button(E, i, false);
+    releaseDueNs[i] = null;
+  } else {
+    releaseDueNs[i] = (pressedAtNs[i] ?? nowNs) + CONFIG.minKeyHoldNs;
+  }
+}
+
+// Apply any deferred releases whose emulated hold has now elapsed. Called once
+// per frame, after emulation has advanced the clock.
+function flushDueReleases() {
+  let nowNs = -1;
+  for (let i = 0; i < releaseDueNs.length; i++) {
+    if (releaseDueNs[i] === null) continue;
+    if (nowNs < 0) nowNs = Number(wasm.emu_time_ns(E));
+    if (nowNs >= releaseDueNs[i]) {
+      wasm.emu_set_button(E, i, false);
+      releaseDueNs[i] = null;
+    }
+  }
+}
+
 // Blit the LCD if the emulator marked it dirty, then queue the next frame.
 // Split out of `tick` so the pacer's "already ahead, skip this frame" path
 // still repaints and still schedules — skipping emulation must not freeze the
 // display or stop the loop.
 function paintAndSchedule() {
+  flushDueReleases();
   if (wasm.emu_fb_take_dirty(E)) {
     const len = wasm.emu_fb_len(E);
     if (len > 0) {
@@ -210,11 +265,23 @@ function setupButtons() {
     el.textContent = b.label;
     const set = (down) => {
       el.classList.toggle("active", down);
-      wasm.emu_set_button(E, i, down);
+      pressButton(i, down);
     };
-    el.addEventListener("pointerdown", (ev) => { ev.preventDefault(); set(true); });
-    el.addEventListener("pointerup", () => set(false));
-    el.addEventListener("pointerleave", () => set(false));
+    // Pointer capture keeps the press attached to this button once it starts:
+    // without it, sliding a few pixels off a 52 px control fires pointerleave
+    // and releases early, which on a touchscreen is most of the time.
+    el.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      try { el.setPointerCapture(ev.pointerId); } catch (_) {}
+      set(true);
+    });
+    el.addEventListener("pointerup", (ev) => {
+      try { el.releasePointerCapture(ev.pointerId); } catch (_) {}
+      set(false);
+    });
+    // No pointerleave handler: with capture held it cannot fire mid-press, and
+    // it used to deliver a second release on every ordinary click.
+    el.addEventListener("pointercancel", () => set(false));
     b._set = set;
     return el;
   };
