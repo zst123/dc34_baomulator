@@ -116,12 +116,24 @@
     stage32 = new Uint32Array(stage);
   }
 
-  // Center-crop "cover" fit: a 640x480 or 1280x720 webcam must not be squashed
-  // into 4:3 320x240 — a distorted QR is a QR the guest may fail to decode.
-  function drawCover(src, sw, sh) {
+  // Fit the source into the sensor frame WITHOUT cropping, letterboxing on a
+  // light background.
+  //
+  // This used to be a "cover" fit (scale to fill, crop the overflow), which is
+  // right for a viewfinder and wrong for a scanner. A 260x239 QR image scales
+  // by 1.231 to fill 320x240, becomes 320x294, and loses 54 rows — finder
+  // patterns and quiet zone with them. Measured: the same picture decodes in 2
+  // frames when it arrives whole, and not at all in 235 frames after a cover
+  // crop. Aspect ratio is still preserved, so nothing is squashed.
+  //
+  // The letterbox is white because a QR needs a light quiet zone around it;
+  // black bars butted against the symbol's edge can defeat the finder.
+  function drawContain(src, sw, sh) {
     if (!sw || !sh) return false;
-    const s = Math.max(CAM.width / sw, CAM.height / sh);
+    const s = Math.min(CAM.width / sw, CAM.height / sh);
     const dw = sw * s, dh = sh * s;
+    capCtx.fillStyle = "#fff";
+    capCtx.fillRect(0, 0, CAM.width, CAM.height);
     capCtx.drawImage(src, (CAM.width - dw) / 2, (CAM.height - dh) / 2, dw, dh);
     return true;
   }
@@ -175,7 +187,7 @@
     if (!active) return;
     if (source === "webcam") {
       if (!video || video.readyState < 2 /* HAVE_CURRENT_DATA */) return;
-      if (!drawCover(video, video.videoWidth, video.videoHeight)) return;
+      if (!drawContain(video, video.videoWidth, video.videoHeight)) return;
       convertSurface();
     } else if (!stillReady) {
       return;                    // still image: already converted, just resend
@@ -242,7 +254,7 @@
     ensureSurfaces();
     stopStream();
     const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
-    if (!drawCover(img, w, h)) return setState("error", "image has no size");
+    if (!drawContain(img, w, h)) return setState("error", "image has no size");
     convertSurface();
     stillReady = true;
     source = "still";

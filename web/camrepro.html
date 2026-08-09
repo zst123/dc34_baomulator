@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Baomulator — camera image repro</title>
+<style>
+ body { background:#101014; color:#eee; font:13px/1.5 system-ui,sans-serif; margin:0; padding:16px; }
+ #out { white-space:pre-wrap; font-family:ui-monospace,monospace; font-size:12px; }
+ .ok { color:#6ee7a8; } .bad { color:#ff8080; } .dim { color:#888; }
+</style>
+</head>
+<body>
+<h3>camera image repro <span class="dim">— feed a specific PNG through the real camera path</span></h3>
+<div id="out">running…</div>
+
+<div id="badge" style="display:none">
+  <div id="lcdwrap"><canvas id="lcd" width="128" height="128"></canvas></div>
+  <div id="buttons"></div><div class="blabels" id="blabels"></div>
+</div>
+<div id="controls"><button id="power"></button>
+  <label><input type="checkbox" id="runbox" checked></label><span id="status"></span></div>
+<div id="console"></div><div id="campanel"></div>
+
+<script>
+// Loads ?img=NAME (default test_qr_code.png) through BaoCam's own image path —
+// the same code a drag-drop uses — and reports whether anything throws.
+//
+// A native camshot run with the same picture does not crash, so if the browser
+// does, the fault is in the JS conversion or the wasm boundary rather than in
+// the device model, and this narrows it to which.
+const out = document.getElementById("out");
+const lines = [];
+const log = (cls, msg) => { lines.push(`<span class="${cls}">${msg}</span>`); out.innerHTML = lines.join("\n"); };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const img = new URLSearchParams(location.search).get("img") || "test_qr_code.png";
+
+let jsErrors = [];
+window.addEventListener("error", (e) => {
+  jsErrors.push(String(e.message || e.error));
+  log("bad", "window error: " + e.message);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  jsErrors.push("unhandled rejection: " + e.reason);
+  log("bad", "unhandled rejection: " + e.reason);
+});
+
+async function main() {
+  for (let i = 0; i < 400 && !(window.baomulator && window.baomulator.E); i++) await sleep(50);
+  const B = window.baomulator;
+  if (!B) { log("bad", "main.js never booted"); return post(); }
+  const wasm = B.wasm, E = B.E;
+  log("ok", "booted; wasm exports emu_camera_frame: " + (typeof wasm.emu_camera_frame === "function"));
+
+  // Boot fast: pacing exists to keep the badge at real time, but the camera
+  // path only exists ~3.9e9 instructions in, which at browser speed is minutes
+  // of paced wall time. Turn pacing off for the run-up.
+  if (B.config) B.config.paceRealtime = false;
+  log("dim", "pacing disabled for the run-up; booting to camera mode…");
+
+  const blob = await (await fetch(img)).blob();
+  log("dim", `${img}: ${blob.size} bytes, ${blob.type}`);
+  const bmp = await createImageBitmap(blob);
+  log("dim", `decoded ${bmp.width}x${bmp.height}`);
+
+  // Feed it through BaoCam exactly as the file picker does.
+  const file = new File([blob], img, { type: blob.type || "image/png" });
+  try {
+    window.BaoCam.loadImageFile(file);
+    log("ok", "BaoCam.loadImageFile accepted it");
+  } catch (err) {
+    log("bad", "loadImageFile threw: " + err);
+  }
+
+  // Let the emulator run with frames being pushed. Any wasm abort surfaces as
+  // an exception out of emu_run, which main.js's rAF loop would swallow into
+  // window.onerror — hence the handlers above.
+  // Wait for the badge to boot, then press Center ('🔥' = straight into
+  // camera/QR mode) and keep feeding frames until it decodes or we give up.
+  const t0 = Date.now();
+  let pressed = false, frames0 = -1;
+  while (Date.now() - t0 < 780000) {
+    await sleep(500);
+    if (jsErrors.length) break;
+    const tS = Number(wasm.emu_time_ns(E)) / 1e9;
+    if (!pressed && tS > 130) {                 // camera path lives past ~132 s emulated
+      document.querySelectorAll("#buttons button.hw")[5]
+        ?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, isPrimary: true }));
+      await sleep(250);
+      document.querySelectorAll("#buttons button.hw")[5]
+        ?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, isPrimary: true }));
+      pressed = true;
+      frames0 = Number(wasm.emu_camera_frames(E));
+      log("ok", `pressed Center at t=${tS.toFixed(1)}s emulated`);
+    }
+    if (pressed && Number(wasm.emu_camera_frames(E)) > 3) break;
+  }
+  let frames1 = wasm.emu_camera_frames ? Number(wasm.emu_camera_frames(E)) : -1;
+  log("dim", `camera frames DMA'd: ${frames0} -> ${frames1}`);
+  log("dim", `emulated t=${(Number(wasm.emu_time_ns(E))/1e9).toFixed(2)}s pc=0x${wasm.emu_dbg_pc(E).toString(16)}`);
+  log(jsErrors.length ? "bad" : "ok",
+      jsErrors.length ? `${jsErrors.length} error(s): ${jsErrors.join(" | ")}` : "no JS/wasm errors");
+  post();
+}
+
+function post() {
+  fetch("/bench-result", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ page: "camrepro", img, errors: jsErrors, log: lines.map(l => l.replace(/<[^>]+>/g, "")) })
+  }).catch(() => {});
+}
+window.addEventListener("load", () => setTimeout(main, 100));
+</script>
+<script src="camera.js"></script>
+<script src="main.js"></script>
+</body>
+</html>

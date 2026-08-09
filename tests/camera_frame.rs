@@ -544,3 +544,48 @@ fn every_mask_yields_exactly_three_finders() {
     assert_eq!(counts, [3; 8], "finder counts per mask");
     assert_eq!(counts[DEFAULT_MASK as usize], 3);
 }
+
+/// Odd host-frame geometries must not panic. The rescale in `sample` had
+/// `if w == host_w { x } else { ... }.min(host_w - 1)`, where `.min` binds to
+/// the else arm ONLY — so the clamp was skipped exactly when the host frame and
+/// the guest geometry agreed on a dimension, and the indexing stayed in bounds
+/// only by coincidence. These are shapes a real host actually pushes: a 260x239
+/// PNG, a 1x1 probe, a phone camera, plus the equal-dimension case that used to
+/// bypass the clamp entirely.
+#[test]
+fn host_frames_of_any_geometry_are_safe() {
+    for &(w, h) in &[
+        (260u32, 239u32), // a user-supplied QR: neither dimension matches
+        (320, 240),       // both match the sensor — the clamp-bypass case
+        (320, 100),       // width matches, height does not
+        (100, 240),       // height matches, width does not
+        (1, 1),           // degenerate
+        (2, 3),           // smaller than the frame on both axes
+        (1280, 720),      // larger than the frame on both axes
+    ] {
+        let mut m = Machine::new();
+        configure(&mut m);
+        let frame = vec![0x80u8; (w as usize) * (h as usize) * 2];
+        assert!(m.soc.cam.push_host_frame(&frame, w, h), "push {w}x{h}");
+        capture_async(&mut m);
+        // Any out-of-range sample would panic here rather than return.
+        advance(&mut m, FRAME_INTERVAL_NS * 2);
+        assert!(!busy(&mut m), "capture should complete for host {w}x{h}");
+    }
+}
+
+/// A geometry whose byte count overflows u32 must be refused, not wrapped.
+/// `len = w * h * 2` used to wrap, sizing the destination slice from the
+/// wrapped value while the fill loops wrote the true pixel count.
+#[test]
+fn absurd_geometry_is_refused_not_wrapped() {
+    let mut m = Machine::new();
+    configure(&mut m);
+    // Slice window of 0xffff x 0xffff: 0xffff * 0xffff * 2 overflows u32.
+    m.write32_phys(CAM + REG_CAM_CFG_LL, 0);
+    m.write32_phys(CAM + REG_CAM_CFG_UR, 0xfffe | (0xfffe << 16));
+    capture_async(&mut m);
+    advance(&mut m, FRAME_INTERVAL_NS * 2);
+    // The point is that it did not panic; the capture is disarmed either way.
+    assert!(!busy(&mut m), "absurd geometry must not wedge the port");
+}

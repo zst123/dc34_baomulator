@@ -252,7 +252,14 @@ impl UdmaCam {
         if w == 0 || h == 0 || base == 0 {
             return None;
         }
-        let len = w * h * 2;
+        // Checked: `w`/`h` come from guest-programmed registers, so a nonsense
+        // geometry must not wrap. Wrapping would size `out` from the wrapped
+        // value while the loops below write `w * h` pixels, running off the end
+        // of the region.
+        let len = match w.checked_mul(h).and_then(|p| p.checked_mul(2)) {
+            Some(v) => v,
+            None => return None,
+        };
         // A frame is 122,880 bytes; resolving the destination region once and
         // filling a contiguous slice avoids ~123k linear region scans per
         // frame, 30 times a second, in a wasm build.
@@ -296,8 +303,19 @@ fn sample(
     if host.is_empty() {
         return (CHROMA_NEUTRAL, pattern.luma(x, y, w, h));
     }
-    let sx = if w == host_w { x } else { x * host_w / w }.min(host_w - 1);
-    let sy = if h == host_h { y } else { y * host_h / h }.min(host_h - 1);
+    // `if a { b } else { c }.min(k)` binds `.min` to the ELSE ARM ONLY — this
+    // was written as one expression and silently skipped the clamp whenever
+    // `w == host_w`, which is the ordinary case (the browser pushes 320x240 and
+    // the guest configures 320 wide). It only stayed in bounds because `x < w`
+    // happened to equal `x < host_w`. Parenthesised, and clamped on every path.
+    let sx = (if w == host_w { x } else { x * host_w / w }).min(host_w - 1);
+    let sy = (if h == host_h { y } else { y * host_h / h }).min(host_h - 1);
     let i = ((sy * host_w + sx) * 2) as usize;
-    (host[i], host[i + 1])
+    // Belt and braces: the clamps above bound `i` to `host.len() - 2` for any
+    // well-formed latch, but `host_w`/`host_h` come from the host over the ABI
+    // and a mismatch must not be a panic in a browser tab.
+    match (host.get(i), host.get(i + 1)) {
+        (Some(&c), Some(&l)) => (c, l),
+        _ => (CHROMA_NEUTRAL, pattern.luma(x, y, w, h)),
+    }
 }

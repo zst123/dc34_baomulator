@@ -108,7 +108,8 @@ async function boot() {
   // Debug handle. `wasm`/`E` are script-scoped `let`s, so they are invisible to
   // other scripts and to the console; tests and manual poking need a way in.
   window.baomulator = { get wasm() { return wasm; }, get E() { return E; },
-                        get pressed() { return releaseDueNs.map((d, i) => d !== null); } };
+                        get pressed() { return releaseDueNs.map((d, i) => d !== null); },
+                        config: CONFIG };
 
   setupButtons();
   // Camera bridge (web/camera.js). It feature-detects the camera exports, so
