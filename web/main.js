@@ -105,6 +105,11 @@ async function boot() {
   }
   if (manifest.entry !== undefined) wasm.emu_set_pc(E, manifest.entry);
 
+  // Debug handle. `wasm`/`E` are script-scoped `let`s, so they are invisible to
+  // other scripts and to the console; tests and manual poking need a way in.
+  window.baomulator = { get wasm() { return wasm; }, get E() { return E; },
+                        get pressed() { return releaseDueNs.map((d, i) => d !== null); } };
+
   setupButtons();
   // Camera bridge (web/camera.js). It feature-detects the camera exports, so
   // this is safe against an emulator build that has none, and it paces itself

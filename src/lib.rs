@@ -513,6 +513,37 @@ pub extern "C" fn emu_watch_set_range(e: *mut Emulator, lo: u32, hi: u32) {
 }
 
 /// Debug: DKPC counters (pushes, pops, irq edges).
+/// Scalar DKPC counters, one per call.
+///
+/// `emu_dbg_dkpc` above returns a tuple, which is not FFI-safe: rustc lowers a
+/// multi-field return through an indirect (sret) pointer, so calling it from JS
+/// as `wasm.emu_dbg_dkpc(e)` silently passes the emulator handle as the return
+/// slot. It is usable from the native harnesses and from nowhere else. These
+/// exist so the browser can actually check that a click reached the backend.
+///
+/// `which`: 0 = pushes (key events queued), 1 = pops (events the guest
+/// consumed), 2 = interrupt edges raised.
+#[no_mangle]
+pub extern "C" fn emu_dbg_dkpc_count(e: *mut Emulator, which: u32) -> u32 {
+    let d = &unsafe { &*e }.mach.soc.dkpc;
+    match which {
+        0 => d.push_count,
+        1 => d.pop_count,
+        _ => d.irq_count,
+    }
+}
+
+/// Debug: 1 while the given badge button (0..5) is held down in the key matrix.
+/// Lets the host confirm the emulator's view of a button matches its own.
+#[no_mangle]
+pub extern "C" fn emu_dbg_button_down(e: *mut Emulator, idx: u32) -> u32 {
+    let e = unsafe { &*e };
+    match BUTTONS.get(idx as usize) {
+        Some(&(node, _, _)) => u32::from(e.mach.soc.dkpc.node_pressed(node)),
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn emu_dbg_dkpc(e: *mut Emulator) -> (u32, u32, u32) {
     let d = &unsafe { &*e }.mach.soc.dkpc;

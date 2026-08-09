@@ -98,6 +98,11 @@ impl Dkpc {
         self.irq_count += 1;
     }
 
+    /// True while `node` is held down (the matrix stores 0 = pressed).
+    pub fn node_pressed(&self, node: u8) -> bool {
+        self.nodes & (1u16 << (node & 15)) == 0
+    }
+
     /// Consume the one-shot irq edge (Soc calls this every sync).
     pub fn take_irq(&mut self) -> bool {
         core::mem::take(&mut self.irq_edge)
