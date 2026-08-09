@@ -43,15 +43,31 @@ reset); the **run** checkbox pauses/resumes the CPU.
 Expect the screen to sit on one frame for long stretches — an idle UI redraws
 continuously without changing. That is normal, not a hang.
 
-Center opens the badge's QR scanner. What it sees comes from the **camera
-panel** below the badge — see [Feeding the camera](#feeding-the-camera).
+### The camera
 
-If the emulator build you are running has no camera *device* yet (the panel says
-so: *"this emulator build has no `emu_camera_frame` export"*), the camera only
-*identifies* (`Camera pid 2155, mid 78`) and the QR screen never acquires a
-frame. The firmware waits ~2.5 s per attempt, retries three times
-(`Retrying camera start-up sequence N/3`), then asks for a reboot that the
-emulator ignores. Expect that branch to burn ~1.2e9 instructions.
+Center enters the badge's QR-scan mode, and the camera is emulated end to end:
+the GC2145 answers its identity registers (`Camera pid 2155, mid 78`) and the
+uDMA capture port at `0x5010_f000` DMAs a frame into IFRAM every ~33 ms of
+emulated time, raising the CAM_RX interrupt that bao-video waits for.
+
+With no webcam attached the emulator feeds a **built-in QR code** (a real
+version-1 symbol reading `test://baomulator`), so the scan path works headless.
+A host can push real frames instead:
+
+```c
+// UYVY, w*h*2 bytes — luma in the odd byte offsets. Latched; the device
+// re-samples it at its own frame rate and rescales to the guest's resolution.
+bool emu_camera_frame(Emulator *e, const uint8_t *data, uint32_t w, uint32_t h);
+// true while the guest wants frames — start/stop the webcam on this
+bool emu_camera_active(Emulator *e);
+// instrumentation / teardown
+uint64_t emu_camera_frames(Emulator *e);
+void     emu_camera_clear(Emulator *e);   // back to the built-in image
+```
+
+In the browser, what the camera sees comes from the **camera panel** below the
+badge — webcam, an image file, or the built-in test QR. See
+[Feeding the camera](#feeding-the-camera).
 
 ## Feeding the camera
 
@@ -132,7 +148,15 @@ cargo build --release --bins
 # screenshots + button injection (ASCII art, PGM frames, controller state)
 /tmp/baomulator-target/release/shot 3G --out /tmp/shots
 /tmp/baomulator-target/release/shot 3G,3.5G --press 1@3.1G+40M --console 600
+
+# camera / QR path: press Center, feed frames, report how far bao-video got
+/tmp/baomulator-target/release/camshot 3.5G 5.5G --out /tmp/shots
+/tmp/baomulator-target/release/camshot --pgm my-qr.pgm   # push a host frame
 ```
+
+`camshot` exits non-zero if no frame was DMA'd or the retry/reboot path was
+entered, so it works as a regression gate. `--out DIR` writes `cam.pgm` (the
+luma plane the guest actually received) next to the OLED screenshot.
 
 `shot --help` lists the options. Two gotchas: `--console N` counts **bytes**,
 not lines (use 600+), and the ASCII dump is downsampled 2:1 — read the `.pgm`
