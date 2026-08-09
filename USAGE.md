@@ -43,11 +43,71 @@ reset); the **run** checkbox pauses/resumes the CPU.
 Expect the screen to sit on one frame for long stretches — an idle UI redraws
 continuously without changing. That is normal, not a hang.
 
-The camera *identifies* (`Camera pid 2155, mid 78`) but its frame path is not
-emulated, so Center leads to a QR-scan screen that never acquires a frame. The
-firmware waits ~2.5 s per attempt, retries three times
+Center opens the badge's QR scanner. What it sees comes from the **camera
+panel** below the badge — see [Feeding the camera](#feeding-the-camera).
+
+If the emulator build you are running has no camera *device* yet (the panel says
+so: *"this emulator build has no `emu_camera_frame` export"*), the camera only
+*identifies* (`Camera pid 2155, mid 78`) and the QR screen never acquires a
+frame. The firmware waits ~2.5 s per attempt, retries three times
 (`Retrying camera start-up sequence N/3`), then asks for a reboot that the
 emulator ignores. Expect that branch to burn ~1.2e9 instructions.
+
+## Feeding the camera
+
+The panel under the badge picks what the emulated GC2145 sees. Three sources:
+
+| Button | What it does |
+|---|---|
+| **◉ webcam** | asks for the host camera and streams it in |
+| **▤ image…** | a still image from a file picker — you can also **drag and drop** an image anywhere on the page |
+| **▦ test QR** | the built-in `web/qr-test.png` target: a QR code at the sensor's own 320x240, so the whole path is demonstrable with no hardware at all |
+
+Nothing is captured until you press one of them — the page never calls
+`getUserMedia` on load, so no permission prompt appears unless you ask for one.
+**stop** releases the camera and frees the frame buffer.
+
+How it works: frames are drawn into an offscreen 320x240 canvas (the sensor
+resolution the badge configures; the firmware slices 256x240 out of it),
+centre-cropped rather than squashed, converted to **UYVY** — byte order
+`U Y0 V Y1`, luma in the odd bytes, the order the real GC2145 delivers — and
+copied into one wasm buffer that is allocated once and reused. Luma is the
+integer approximation `(77R + 150G + 29B) >> 8`; chroma is left at a neutral
+`0x80` because `bao_video` only ever reads the two luma bytes of each word.
+
+Capture is paced off the guest, not off the render loop: `camera.js` polls
+`emu_camera_active()` on its own ~30 fps timer and does nothing at all while the
+badge is not capturing, so `emu_run` is never made to wait for a frame. The
+panel's second line tells you which side is holding things up — *"badge is not
+capturing — press ● (Enter)"* versus *"feeding the badge · N frames pushed"*.
+
+> **The webcam needs a secure origin.** Browsers only expose `getUserMedia` in a
+> secure context. `http://localhost` and `http://127.0.0.1` count as secure, so
+> `./serve.sh` on your own machine is fine — but **a LAN IP does not**. Open the
+> page as `http://192.168.1.20:8000` from another machine and the webcam button
+> will report that the API is unavailable, with no way to grant permission. Use
+> an SSH tunnel (`ssh -L 8000:localhost:8000 host`), serve over https, or fall
+> back to **image…** / **test QR**, which work on any origin.
+
+Other things that bite: a denied permission is remembered per origin (clear it
+from the padlock icon in the address bar), and *"camera is in use by another
+application"* means exactly that — most Linux webcams are single-open.
+
+### Testing the camera path without a camera
+
+```sh
+python3 tools/wasmbench.py --browser /snap/bin/firefox --headless \
+    --fake-webcam --page camtest.html --no-record
+```
+
+`web/camtest.html` drives `camera.js` against a mock module that implements the
+camera ABI, so the conversion, the buffer reuse, the `emu_camera_active` gating
+and the copy into linear memory are all checked without the emulator — then it
+loads the real `.wasm` and either exercises the ABI for real or reports that
+this build has no camera exports and only checks that the page degrades instead
+of breaking. `--fake-webcam` gives the browser a synthetic camera and
+auto-grants the permission prompt, so the `getUserMedia` branch is covered too.
+Open the page directly in a browser to see the same table.
 
 ## Rebuilding after a code change
 

@@ -34,6 +34,11 @@ const iv = setInterval(() => {
       waitedSec: waited,
       milestonesHit: hit,
       status: st ? st.textContent : "(no status)",
+      // camera.js builds the capture panel itself; if it threw on load the
+      // page would still boot and this is the only thing that would notice.
+      cameraPanel: d ? !!d.querySelector("#campanel .camstate") : false,
+      cameraStatus: d && d.querySelector("#campanel .camsub")
+        ? d.querySelector("#campanel .camsub").textContent : "(none)",
       consoleChars: text.length,
       consoleTail: text.slice(-500),
       ua: navigator.userAgent,

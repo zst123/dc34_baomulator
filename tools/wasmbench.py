@@ -76,6 +76,16 @@ def summarize(r, tag):
     if "error" in r and "mipsOverall" not in r:
         print(f"FAILED: {r['error']}")
         return
+    if r.get("camtest"):            # web/camtest.html
+        print()
+        print("=== camera path self-test ===")
+        for t in r.get("tests", []):
+            mark = "SKIP" if t["ok"] == "skip" else ("ok  " if t["ok"] else "FAIL")
+            print(f"  [{mark}] {t['name']}" + (f"   ({t['info']})" if t.get("info") else ""))
+        print(f"  {r['pass']} passed, {r['fail']} failed, {r['skip']} skipped")
+        print(f"  secure context: {r.get('isSecureContext')} at {r.get('origin')}")
+        print(f"  UA              {r['ua']}")
+        return
     if "mipsOverall" not in r:      # a --page that reports something else
         print(json.dumps(r, indent=2)[:4000])
         return
@@ -119,6 +129,14 @@ user_pref("app.update.enabled", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
 """
 
+# A headless browser has no webcam. Both engines can synthesise one (an
+# animated test pattern) and auto-grant the permission prompt, which is what
+# web/camtest.html needs to exercise getUserMedia for real.
+FF_FAKE_CAM_PREFS = """\
+user_pref("media.navigator.streams.fake", true);
+user_pref("media.navigator.permission.disabled", true);
+"""
+
 
 def browser_cmd(args, url):
     """Build the launch command. Firefox needs a dedicated profile and the
@@ -144,7 +162,7 @@ def browser_cmd(args, url):
         shutil.rmtree(prof, ignore_errors=True)
         os.makedirs(prof, exist_ok=True)
         with open(os.path.join(prof, "user.js"), "w") as f:
-            f.write(FF_PREFS)
+            f.write(FF_PREFS + (FF_FAKE_CAM_PREFS if args.fake_webcam else ""))
         cmd = [args.browser]
         if args.headless:
             cmd.append("--headless")
@@ -162,6 +180,9 @@ def browser_cmd(args, url):
                 "--window-size", "1280,1024", url]
         return cmd, env
     cmd = [args.browser]
+    if args.fake_webcam:
+        cmd += ["--use-fake-device-for-media-stream",
+                "--use-fake-ui-for-media-stream"]
     if args.headless:
         # Chrome/Chromium spelling; harmless for anything that ignores it.
         cmd += ["--headless=new", "--disable-gpu",
@@ -187,6 +208,9 @@ def main():
                     help="browser binary to launch (e.g. /snap/bin/firefox)")
     ap.add_argument("--headless", action="store_true",
                     help="pass --headless to the browser")
+    ap.add_argument("--fake-webcam", action="store_true",
+                    help="give the browser a synthetic webcam and auto-grant "
+                         "the permission prompt (for --page camtest.html)")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--no-content-sandbox", action="store_true",
                     help="set MOZ_DISABLE_CONTENT_SANDBOX; only if the browser "
