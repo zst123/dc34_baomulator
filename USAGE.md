@@ -43,8 +43,11 @@ reset); the **run** checkbox pauses/resumes the CPU.
 Expect the screen to sit on one frame for long stretches — an idle UI redraws
 continuously without changing. That is normal, not a hang.
 
-The camera is not emulated, so Center leads to a QR-scan screen that never
-acquires a frame (`Camera pid 0, mid 0` in the console).
+The camera *identifies* (`Camera pid 2155, mid 78`) but its frame path is not
+emulated, so Center leads to a QR-scan screen that never acquires a frame. The
+firmware waits ~2.5 s per attempt, retries three times
+(`Retrying camera start-up sequence N/3`), then asks for a reboot that the
+emulator ignores. Expect that branch to burn ~1.2e9 instructions.
 
 ## Rebuilding after a code change
 

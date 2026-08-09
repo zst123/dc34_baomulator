@@ -68,12 +68,17 @@ instructions, 92% of them `aes32esmi`); and gating the debug pc ring.
 ### The golden-output oracle
 
 The 3e9-instruction console output is deterministic — md5
-`1550bd17ceb9d6815fa4df7372c06ca8`. Every optimization above preserves it
+`20dea3a9d707e0f50b7e622a933a8fcb`. Every optimization above preserves it
 byte-for-byte, which is what makes "semantically transparent" checkable rather
 than arguable, especially for changes that reorder *when* device time advances.
 
 **If a change requires updating the golden hash, that is a behaviour change
 needing justification — not a new baseline.**
+
+It has been re-baselined exactly once, from `1550bd17ceb9d6815fa4df7372c06ca8`:
+modelling the camera's I2C identity registers made `bao_video` report
+`Camera pid 2155, mid 78` instead of `pid 0, mid 0`. That is the real GC2145
+responding as hardware does, and it is the only console line that changed.
 
 ## Verifying
 

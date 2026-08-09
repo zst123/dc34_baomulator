@@ -31,7 +31,7 @@ BASE_REF="${1:-14fdcb3}"
 OPT_REF="${2:-HEAD}"
 REPS="${3:-3}"
 INSNS="${4:-3000000000}"
-GOLDEN_MD5="${GOLDEN_MD5:-1550bd17ceb9d6815fa4df7372c06ca8}"
+GOLDEN_MD5="${GOLDEN_MD5:-20dea3a9d707e0f50b7e622a933a8fcb}"
 
 export RUSTUP_HOME="$REPO/toolchain/rustup"
 export CARGO_HOME="$REPO/toolchain/cargo"
