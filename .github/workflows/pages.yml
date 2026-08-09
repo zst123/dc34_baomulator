@@ -1,0 +1,89 @@
+name: Deploy web/ to GitHub Pages
+
+# Publishes the emulator page. `web/` is committed complete — the wasm module,
+# the converted firmware chunks and the assets — so this deploys it as-is and
+# does not build anything. That is deliberate: the Rust toolchain is vendored in
+# ./toolchain (gitignored, ~775 MB) and building in CI would need a different
+# toolchain from the one every local result is measured against.
+#
+# The trade is that a stale `web/baomulator.wasm` would ship silently. It has
+# happened once: the module was rebuilt before a merge instead of after, and the
+# browser ran without the decoded-block engine for a while. `check_boot.sh` now
+# fails loudly on that locally, and the `freshness` job below repeats the check
+# here so a stale module cannot reach the site unnoticed.
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      # Only redeploy when something the site actually serves changes.
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+# Least privilege: the deploy needs Pages + OIDC, nothing needs write access to
+# the repository itself.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time. `cancel-in-progress: false` because cancelling a
+# half-finished deployment can leave the site on a partial upload.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  # Advisory: rebuild the wasm and compare it with the committed one. This does
+  # NOT gate the deploy — a mismatch on a machine with a different Rust version
+  # is expected and should not block publishing a doc typo — but it puts a
+  # visible warning in the run summary when the module is behind the source.
+  freshness:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Rebuild and compare
+        run: |
+          cargo build --release --target wasm32-unknown-unknown
+          fresh=target/wasm32-unknown-unknown/release/baomulator.wasm
+          if cmp -s "$fresh" web/baomulator.wasm; then
+            echo "committed web/baomulator.wasm matches a fresh build" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### :warning: web/baomulator.wasm looks stale"
+              echo ""
+              echo "It differs from a build of the current source. If the difference is"
+              echo "real (not just a compiler-version difference), run \`./build.sh\` and"
+              echo "commit the rebuilt module — otherwise the site ships without whatever"
+              echo "changed in \`src/\`."
+              echo ""
+              echo "| | md5 | bytes |"
+              echo "|---|---|---|"
+              echo "| committed | $(md5sum < web/baomulator.wasm | cut -d' ' -f1) | $(stat -c%s web/baomulator.wasm) |"
+              echo "| fresh | $(md5sum < "$fresh" | cut -d' ' -f1) | $(stat -c%s "$fresh") |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/configure-pages@v5
+
+      - name: Upload web/
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
